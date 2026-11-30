@@ -1056,8 +1056,18 @@ pattern_tabs = st.tabs(["Bat Pattern", "More Patterns (Soon)"])
 with pattern_tabs[0]:
     col_ready, col_conf = st.columns(2)
 
-    ready_items = [result for key, result in result_map.items() if len(key) == 3 and key[2] == 1]
-    conf_items = [result for key, result in result_map.items() if len(key) == 3 and key[2] == 2]
+    ready_by_key = {
+        (result.coin, result.timeframe): result
+        for result in results
+        if result.state == 1 and result.timeframe in selected_tfs
+    }
+    confirmed_by_key = {
+        (result.coin, result.timeframe): result
+        for result in results
+        if result.state == 2 and result.timeframe in selected_tfs
+    }
+    ready_items = list(ready_by_key.values())
+    conf_items = list(confirmed_by_key.values())
 
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")
