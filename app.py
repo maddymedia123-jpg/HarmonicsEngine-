@@ -12,6 +12,7 @@ import streamlit.components.v1 as components
 from bat_engine import BatScanResult, enrich_multi_timeframe_context, run_bat_engine
 from market_data import (
     DEFAULT_PERP_SYMBOLS,
+    MarketDataError,
     TF_HOURS,
     TF_ORDER,
     TIMEFRAME_OPTIONS,
@@ -64,7 +65,7 @@ def to_gate_contract(coin_or_sym: str) -> str:
 
 
 @st.cache_data(ttl=20)
-def fetch_gate_last_price(coin_or_sym: str) -> Optional[float]:
+def fetch_gate_last_price(coin_or_sym: str, refresh_generation: int = 0) -> Optional[float]:
     contract = to_gate_contract(coin_or_sym)
     try:
         resp = requests.get(
@@ -77,14 +78,21 @@ def fetch_gate_last_price(coin_or_sym: str) -> Optional[float]:
         if isinstance(data, list) and data:
             val = data[0].get("last") or data[0].get("mark_price")
             if val is not None:
-                return float(val)
-    except Exception:
-        pass
-    return None
+                price = float(val)
+                if np.isfinite(price) and price > 0:
+                    return price
+        raise MarketDataError(f"Gate.io returned no valid live price for {contract}")
+    except Exception as exc:
+        raise MarketDataError(f"Gate.io live price request failed for {contract}: {exc}") from exc
 
 
 @st.cache_data(ttl=30)
-def fetch_gate_klines(coin_or_sym: str, tf_label: str, limit: int = 250) -> pd.DataFrame:
+def fetch_gate_klines(
+    coin_or_sym: str,
+    tf_label: str,
+    limit: int = 250,
+    refresh_generation: int = 0,
+) -> pd.DataFrame:
     contract = to_gate_contract(coin_or_sym)
     interval = GATE_INTERVAL_MAP.get(tf_label, "1h")
     try:
@@ -96,13 +104,14 @@ def fetch_gate_klines(coin_or_sym: str, tf_label: str, limit: int = 250) -> pd.D
         resp.raise_for_status()
         rows = resp.json()
         if not isinstance(rows, list) or not rows:
-            return pd.DataFrame()
+            raise MarketDataError(f"Gate.io returned no candles for {contract} {tf_label}")
         sorted_rows = sorted(
             [r for r in rows if isinstance(r, dict)],
             key=lambda x: float(x.get("t", 0.0)),
         )
         recs = [
             {
+                "timestamp": pd.to_datetime(int(r.get("t", 0)), unit="s", utc=True),
                 "open": float(r.get("o", 0.0)),
                 "high": float(r.get("h", 0.0)),
                 "low": float(r.get("l", 0.0)),
@@ -111,9 +120,18 @@ def fetch_gate_klines(coin_or_sym: str, tf_label: str, limit: int = 250) -> pd.D
             }
             for r in sorted_rows
         ]
-        return pd.DataFrame(recs)
-    except Exception:
-        return pd.DataFrame()
+        frame = pd.DataFrame(recs).sort_values("timestamp").tail(limit).reset_index(drop=True)
+        numeric_columns = ["open", "high", "low", "close", "volume"]
+        for column in numeric_columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        if frame[["timestamp", *numeric_columns]].isna().any().any() or not np.isfinite(
+            frame[numeric_columns].to_numpy(dtype=float)
+        ).all():
+            raise MarketDataError(f"Gate.io returned malformed candles for {contract} {tf_label}")
+        frame.attrs["source"] = "Gate.io"
+        return frame
+    except Exception as exc:
+        raise MarketDataError(f"Gate.io candle request failed for {contract} {tf_label}: {exc}") from exc
 
 
 def fmt_price(val: Optional[float]) -> str:
@@ -147,6 +165,8 @@ def evaluate_sl_and_tp_posture(trade: Dict[str, object]) -> Tuple[str, Optional[
         return "SL HIT", primary_sl if isinstance(primary_sl, (int, float)) else None, "SL hit—trade closing after grace window."
     if tp1_hit and tp2_hit and tp3_hit:
         return "TP HIT", None, "All TPs hit—trade closing after grace window."
+    if tp3_hit:
+        return "TP3 HIT", None, "TP3 hit—target complete; verify remaining target flags and close state."
     if tp2_hit:
         be_val = float(be_sl) if isinstance(be_sl, (int, float)) else (float(entry_p) if isinstance(entry_p, (int, float)) else None)
         return "BREAK-EVEN SL (TP3 FOCUS)", be_val, "TP2 hit—keep SL at Break-Even and target TP3."
@@ -334,6 +354,8 @@ def render_pattern_mapping_chart(
 if "storage_ready" not in st.session_state:
     init_storage()
     st.session_state.storage_ready = True
+if "scan_refresh_generation" not in st.session_state:
+    st.session_state.scan_refresh_generation = 0
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = list(DEFAULT_PERP_SYMBOLS)
 if "active_trades" not in st.session_state:
@@ -410,8 +432,6 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Display Options")
-    show_overstretched = st.checkbox("Show overstretched READY TO BE (W) rows", value=False)
-
     with st.expander("Pine Bat Engine Parameters"):
         pivot_left = st.number_input("Pivot Left Strength", min_value=1, max_value=20, value=4)
         pivot_right = st.number_input("Pivot Right Strength", min_value=1, max_value=20, value=4)
@@ -426,12 +446,16 @@ with st.sidebar:
         sigma_mult = st.number_input("Sigma Overstretch Multiplier", min_value=0.5, max_value=10.0, value=2.5, step=0.1)
 
     if st.button("Refresh Now", use_container_width=True):
+        st.session_state.scan_refresh_generation += 1
         st.cache_data.clear()
         st.rerun()
 
-symbols_list = st.session_state.watchlist if st.session_state.watchlist else list(DEFAULT_PERP_SYMBOLS)
+scan_refresh_generation = int(st.session_state.scan_refresh_generation)
+raw_symbols = st.session_state.watchlist if st.session_state.watchlist else list(DEFAULT_PERP_SYMBOLS)
+symbols_list = list(dict.fromkeys(to_perp_symbol(symbol) for symbol in raw_symbols))
 if not selected_tfs:
     selected_tfs = ["1H", "2H", "4H", "1D"]
+selected_tfs = list(dict.fromkeys(selected_tfs))
 
 params = {
     "pivot_left": int(pivot_left),
@@ -457,8 +481,17 @@ gate_diff_pct_by_coin: Dict[str, Optional[float]] = {}
 
 for sym in symbols_list:
     coin = clean_coin_name(sym)
-    b_price = fetch_perp_last_price(sym)
-    g_price = fetch_gate_last_price(coin)
+    try:
+        b_price = fetch_perp_last_price(sym, refresh_generation=scan_refresh_generation)
+    except MarketDataError as exc:
+        b_price = None
+        st.warning(f"Binance USD-M live price unavailable for {coin}: {exc}")
+    g_price: Optional[float] = None
+    if feed_mode != "Binance Swap (Matches TV)":
+        try:
+            g_price = fetch_gate_last_price(coin, refresh_generation=scan_refresh_generation)
+        except MarketDataError:
+            g_price = None
     diff_pct: Optional[float] = None
     if isinstance(b_price, (int, float)) and isinstance(g_price, (int, float)) and b_price > 0:
         diff_pct = abs(g_price - b_price) / b_price * 100.0
@@ -468,8 +501,8 @@ for sym in symbols_list:
         last_price_by_coin[coin] = g_price if g_price is not None else b_price
         source_used_by_coin[coin] = "Gate.io" if g_price is not None else "Binance"
     elif feed_mode == "Binance Swap (Matches TV)":
-        last_price_by_coin[coin] = b_price if b_price is not None else g_price
-        source_used_by_coin[coin] = "Binance" if b_price is not None else "Gate.io"
+        last_price_by_coin[coin] = b_price
+        source_used_by_coin[coin] = "Binance"
     else:
         if g_price is not None and (b_price is None or (diff_pct is not None and diff_pct <= 0.35)):
             last_price_by_coin[coin] = g_price
@@ -480,62 +513,111 @@ for sym in symbols_list:
 
 results: List[BatScanResult] = []
 df_lookup: Dict[tuple, pd.DataFrame] = {}
+scan_errors: List[str] = []
 
 for tf in selected_tfs:
     for sym in symbols_list:
         coin = clean_coin_name(sym)
         try:
-            b_df = fetch_perp_klines(sym, tf, limit=250)
-            g_df = fetch_gate_klines(coin, tf, limit=250)
+            b_df_error: Optional[Exception] = None
+            try:
+                b_df = fetch_perp_klines(
+                    sym,
+                    tf,
+                    limit=500,
+                    refresh_generation=scan_refresh_generation,
+                )
+            except Exception as exc:
+                b_df = pd.DataFrame()
+                b_df_error = exc
+            g_df = pd.DataFrame()
+            if feed_mode != "Binance Swap (Matches TV)":
+                try:
+                    g_df = fetch_gate_klines(
+                        coin,
+                        tf,
+                        limit=500,
+                        refresh_generation=scan_refresh_generation,
+                    )
+                except MarketDataError as exc:
+                    if feed_mode == "Gate.io Swap":
+                        st.warning(f"Gate.io candle fallback for {coin} ({tf}): {exc}")
+            if b_df.empty and g_df.empty and b_df_error is not None:
+                raise b_df_error
             if feed_mode == "Gate.io Swap":
                 df = g_df if not g_df.empty else b_df
             elif feed_mode == "Binance Swap (Matches TV)":
-                df = b_df if not b_df.empty else g_df
+                df = b_df
+            elif not g_df.empty and not b_df.empty:
+                b_last = float(b_df["close"].iloc[-1])
+                g_last = float(g_df["close"].iloc[-1])
+                df = g_df if b_last > 0 and abs(g_last - b_last) / b_last <= 0.35 else b_df
             else:
-                if not g_df.empty and not b_df.empty:
-                    b_last = float(b_df["close"].iloc[-1])
-                    g_last = float(g_df["close"].iloc[-1])
-                    df = g_df if b_last > 0 and abs(g_last - b_last) / b_last <= 0.35 else b_df
-                else:
-                    df = g_df if not g_df.empty else b_df
+                df = g_df if not g_df.empty else b_df
 
-            if last_price_by_coin.get(coin) is None and df is not None and not df.empty:
-                last_price_by_coin[coin] = float(df["close"].iloc[-1])
+            if df.empty:
+                raise MarketDataError(f"No usable candles returned for {coin} {tf}")
+            if b_df_error is not None and feed_mode != "Gate.io Swap":
+                st.warning(
+                    f"Binance USD-M candles unavailable for {coin} ({tf}); using "
+                    f"{df.attrs.get('source', 'selected feed')}: {b_df_error}"
+                )
+            minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
+            if len(df) < minimum_history:
+                raise MarketDataError(
+                    f"Insufficient candle history for {coin} {tf}: {len(df)} bars returned"
+                )
+            fallback_errors = df.attrs.get("fallback_errors", [])
+            if fallback_errors:
+                st.warning(
+                    f"Binance USD-M unavailable for {coin} ({tf}); using {df.attrs.get('source', 'fallback')}: "
+                    + "; ".join(fallback_errors)
+                )
+            if len(df) < 500:
+                st.info(f"{coin} {tf}: {len(df)} candles available from {df.attrs.get('source', 'selected feed')}.")
+            source_used_by_coin[coin] = str(df.attrs.get("source", source_used_by_coin.get(coin, "Swap")))
         except Exception as exc:
             st.warning(f"Swap fetch issue for {coin} ({tf}): {exc}")
+            scan_errors.append(f"{coin} {tf}: {exc}")
             df = pd.DataFrame()
         df_lookup[(coin, tf)] = df
-        results.append(run_bat_engine(df, sym, coin, tf, params))
+        scan_result = run_bat_engine(df, sym, coin, tf, params)
+        if df.empty:
+            scan_result.status_desc = f"DATA ERROR: {scan_errors[-1].split(': ', 1)[-1]}"
+            scan_result.error_msg = scan_errors[-1]
+        results.append(scan_result)
 
 results = enrich_multi_timeframe_context(results)
 
-# Deduplicated & strictly validated result list (deduped_results)
-deduped_results: List[BatScanResult] = []
-seen_pairs = set()
-for r in results:
-    expected_coin = clean_coin_name(r.symbol)
-    if r.coin != expected_coin or r.timeframe not in selected_tfs:
-        continue
-    pair_key = (r.coin, r.timeframe)
-    if pair_key in seen_pairs:
-        continue
-    seen_pairs.add(pair_key)
-    deduped_results.append(r)
+try:
+    st.session_state.logbook = record_generated_signals(st.session_state.logbook, results)
+except Exception as exc:
+    st.warning(f"Signal logbook write failed; scan results are still available: {exc}")
+try:
+    record_scan_heartbeat(
+        {
+            "symbols_count": len(symbols_list),
+            "timeframes": list(selected_tfs),
+            "result_count": len(results),
+            "ready_to_be_count": sum(1 for result in results if result.state == 1),
+            "confirmed_count": sum(1 for result in results if result.state == 2),
+            "active_trade_count": len(st.session_state.active_trades),
+            "error_count": len(scan_errors),
+            "errors": scan_errors[:50],
+            "primary_feed": "Binance USD-M",
+        }
+    )
+except Exception as exc:
+    st.warning(f"Scan heartbeat write failed; scan results are still available: {exc}")
 
-results = deduped_results
-st.session_state.logbook = record_generated_signals(st.session_state.logbook, results)
-record_scan_heartbeat(
-    {
-        "symbols_count": len(symbols_list),
-        "timeframes": list(selected_tfs),
-        "result_count": len(results),
-        "ready_to_be_count": sum(1 for result in results if result.status_label == "READY TO BE"),
-        "confirmed_count": sum(1 for result in results if result.status_label == "CONFIRMED"),
-        "active_trade_count": len(st.session_state.active_trades),
-        "primary_feed": "Binance USD-M",
-    }
-)
-result_map: Dict[tuple, BatScanResult] = {(r.coin, r.timeframe): r for r in results}
+result_map: Dict[tuple, BatScanResult] = {}
+state_rank = {0: 0, 1: 1, 2: 2, 3: 0}
+for result in results:
+    key = (result.coin, result.timeframe)
+    result_map[(*key, result.state)] = result
+    existing = result_map.get(key)
+    if existing is None or state_rank.get(result.state, 0) > state_rank.get(existing.state, 0):
+        result_map[key] = result
 
 now_ts = datetime.now(PKT_TZ).timestamp()
 surviving_trades: List[Dict[str, object]] = []
@@ -545,8 +627,6 @@ for trade in st.session_state.active_trades:
     tf = str(trade["timeframe"])
     direction = str(trade["pattern_type"])
     live_price = last_price_by_coin.get(coin)
-    if live_price is None:
-        live_price = trade.get("last_price")
     trade["last_price"] = live_price
 
     latest_scan = result_map.get((coin, tf))
@@ -609,11 +689,14 @@ for trade in st.session_state.active_trades:
 st.session_state.active_trades = surviving_trades
 save_active_trades(st.session_state.active_trades)
 
-st.session_state.logbook = sync_logbook_outcomes(
-    st.session_state.logbook,
-    st.session_state.active_trades,
-    last_price_by_coin,
-)
+try:
+    st.session_state.logbook = sync_logbook_outcomes(
+        st.session_state.logbook,
+        st.session_state.active_trades,
+        last_price_by_coin,
+    )
+except Exception as exc:
+    st.warning(f"Logbook outcome sync failed; scan results are still available: {exc}")
 
 committed_keys = {(t.get("coin"), t.get("timeframe")) for t in st.session_state.active_trades}
 
@@ -674,6 +757,15 @@ def _dispatch_discord_for_trade_state(trade: Dict[str, object], partner_summary:
             event_key=f"all_tp_hit_{coin}_{tf}",
             title=f"TP HIT — {coin}USDT.P [{tf}] ({direction})",
             description=f"All TPs hit. Logged for backtest; closing active slot after {post_exit_grace_hrs}h window.",
+            fields=fields,
+            webhook_url_override=discord_webhook_url,
+            color=0x10B981,
+        )
+    elif tp3_hit:
+        send_discord_webhook_alert(
+            event_key=f"tp3_hit_{coin}_{tf}",
+            title=f"TP3 HIT — {coin}USDT.P [{tf}] ({direction})",
+            description="TP3 hit. Verify target completion and logbook state.",
             fields=fields,
             webhook_url_override=discord_webhook_url,
             color=0x10B981,
@@ -785,8 +877,8 @@ def trigger_agent_for_committed_and_target(target_coin: str, target_tf: str, tar
         tr_ctx["is_committed"] = True
         _refresh_single_item_summary(c, tf, tr_ctx)
 
-    for sc in deduped_results:
-        if sc.status_label == "IDLE":
+    for sc in results:
+        if sc.state not in (1, 2):
             continue
         if (sc.coin, sc.timeframe) in visited:
             continue
@@ -964,10 +1056,8 @@ pattern_tabs = st.tabs(["Bat Pattern", "More Patterns (Soon)"])
 with pattern_tabs[0]:
     col_ready, col_conf = st.columns(2)
 
-    ready_items = [
-        r for r in deduped_results if r.status_label == "READY TO BE" and (show_overstretched or not r.overstretched)
-    ]
-    conf_items = [r for r in deduped_results if r.status_label == "CONFIRMED"]
+    ready_items = [result for key, result in result_map.items() if len(key) == 3 and key[2] == 1]
+    conf_items = [result for key, result in result_map.items() if len(key) == 3 and key[2] == 2]
 
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")
@@ -1051,11 +1141,14 @@ with pattern_tabs[0]:
 
                         st.session_state.active_trades.append(new_trade)
                         save_active_trades(st.session_state.active_trades)
-                        st.session_state.logbook = sync_logbook_outcomes(
-                            st.session_state.logbook,
-                            st.session_state.active_trades,
-                            last_price_by_coin,
-                        )
+                        try:
+                            st.session_state.logbook = sync_logbook_outcomes(
+                                st.session_state.logbook,
+                                st.session_state.active_trades,
+                                last_price_by_coin,
+                            )
+                        except Exception as exc:
+                            st.warning(f"Logbook outcome sync failed; trade remains active: {exc}")
 
                         tf_h = TF_HOURS.get(r.timeframe, 1.0)
                         if discord_enabled and r.total_score >= int(discord_low_threshold):

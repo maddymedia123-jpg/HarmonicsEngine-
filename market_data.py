@@ -70,6 +70,10 @@ DEFAULT_PERP_SYMBOLS: List[str] = [
 DEFAULT_20_SYMBOLS: List[str] = list(DEFAULT_PERP_SYMBOLS)
 
 
+class MarketDataError(RuntimeError):
+    """Raised when a market-data request cannot return a usable result."""
+
+
 def now_pkt() -> datetime:
     return datetime.now(PKT_TZ)
 
@@ -110,32 +114,86 @@ def _to_bybit_linear(symbol: str) -> str:
 
 
 def _binance_symbol(symbol: str) -> str:
-    return to_perp_symbol(symbol).replace(".P", "")
+    value = str(symbol).upper().strip().split("@", 1)[0]
+    parts = value.split(":")
+    exchanges = {"BINANCE", "BYBIT", "OKX", "OKEX", "KUCOIN", "GATE", "GATEIO", "PERP"}
+    if parts[0] in exchanges:
+        value = parts[-1]
+    elif parts[-1] in exchanges:
+        value = parts[0]
+    elif len(parts) > 1 and parts[-1] in {"USDT", "USDC", "USD", "BUSD"}:
+        value = parts[0]
+    elif len(parts) > 1:
+        value = parts[-1]
+
+    value = value.replace(".P", "").replace("-SWAP", "").replace("_PERP", "").replace("-PERP", "")
+    value = value.replace("/", "").replace("-", "").replace("_", "")
+    for quote in ("USDT", "USDC", "BUSD", "USD"):
+        if value.endswith(quote):
+            return f"{value[:-len(quote)]}USDT"
+    return f"{value}USDT"
+
+
+def _normalize_candles(df: pd.DataFrame, limit: int, source: str) -> pd.DataFrame:
+    columns = ["timestamp", "open", "high", "low", "close", "volume"]
+    if df.empty:
+        return pd.DataFrame(columns=columns)
+    if any(column not in df.columns for column in columns):
+        raise MarketDataError(f"{source} returned candles with missing OHLCV fields")
+
+    normalized = df.loc[:, columns].copy()
+    normalized["timestamp"] = pd.to_datetime(normalized["timestamp"], utc=True, errors="coerce")
+    for column in columns[1:]:
+        normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
+    if normalized.isna().any().any():
+        raise MarketDataError(f"{source} returned invalid timestamps or non-numeric OHLCV values")
+    if not np.isfinite(normalized[columns[1:]].to_numpy(dtype=float)).all():
+        raise MarketDataError(f"{source} returned non-finite OHLCV values")
+    normalized = (
+        normalized.drop_duplicates("timestamp", keep="last")
+        .sort_values("timestamp")
+        .tail(limit)
+        .reset_index(drop=True)
+    )
+    normalized.attrs["source"] = source
+    return normalized
 
 
 def _binance_candles(binance_sym: str, tf_label: str, limit: int) -> pd.DataFrame:
-    interval = BINANCE_INTERVAL_MAP.get(tf_label, "1h")
+    if tf_label not in BINANCE_INTERVAL_MAP:
+        raise MarketDataError(f"Unsupported Binance USD-M timeframe: {tf_label}")
+    if limit < 1:
+        raise MarketDataError("Candle limit must be at least one")
+    interval = BINANCE_INTERVAL_MAP[tf_label]
+    request_limit = min(max(int(limit), 1) + 1, 1500)
     resp = requests.get(
         f"{BINANCE_BASE_URL}/fapi/v1/klines",
-        params={"symbol": binance_sym, "interval": interval, "limit": min(limit, 1500)},
-        timeout=7,
+        params={"symbol": binance_sym, "interval": interval, "limit": request_limit},
+        timeout=10,
     )
     resp.raise_for_status()
     raw = resp.json()
-    if not raw:
-        return pd.DataFrame()
-    rows = [
-        {
-            "timestamp": pd.to_datetime(int(item[0]), unit="ms", utc=True),
-            "open": float(item[1]),
-            "high": float(item[2]),
-            "low": float(item[3]),
-            "close": float(item[4]),
-            "volume": float(item[5]),
-        }
-        for item in raw
-    ]
-    return pd.DataFrame(rows).sort_values("timestamp").tail(limit).reset_index(drop=True)
+    if not isinstance(raw, list):
+        message = raw.get("msg", raw) if isinstance(raw, dict) else raw
+        raise MarketDataError(f"Binance USD-M kline API error for {binance_sym}: {message}")
+    rows = []
+    now_ms = int(pd.Timestamp.now(tz="UTC").timestamp() * 1000)
+    for item in raw:
+        if not isinstance(item, list) or len(item) < 7:
+            raise MarketDataError("Binance USD-M returned a malformed kline")
+        if int(item[6]) >= now_ms:
+            continue
+        rows.append(
+            {
+                "timestamp": pd.to_datetime(int(item[0]), unit="ms", utc=True),
+                "open": item[1],
+                "high": item[2],
+                "low": item[3],
+                "close": item[4],
+                "volume": item[5],
+            }
+        )
+    return _normalize_candles(pd.DataFrame(rows), limit, "Binance USD-M")
 
 
 def _okx_candles(inst_id: str, tf_label: str, limit: int) -> pd.DataFrame:
@@ -160,7 +218,7 @@ def _okx_candles(inst_id: str, tf_label: str, limit: int) -> pd.DataFrame:
         }
         for item in raw
     ]
-    return pd.DataFrame(rows).sort_values("timestamp").tail(limit).reset_index(drop=True)
+    return _normalize_candles(pd.DataFrame(rows), limit, "OKX")
 
 
 def _bybit_candles(bybit_sym: str, tf_label: str, limit: int) -> pd.DataFrame:
@@ -185,31 +243,39 @@ def _bybit_candles(bybit_sym: str, tf_label: str, limit: int) -> pd.DataFrame:
         }
         for item in raw
     ]
-    return pd.DataFrame(rows).sort_values("timestamp").tail(limit).reset_index(drop=True)
+    return _normalize_candles(pd.DataFrame(rows), limit, "Bybit")
 
 
 @st.cache_data(ttl=25, show_spinner=False)
-def fetch_perp_klines(symbol: str, tf_label: str, limit: int = 250) -> pd.DataFrame:
+def fetch_perp_klines(
+    symbol: str,
+    tf_label: str,
+    limit: int = 500,
+    refresh_generation: int = 0,
+) -> pd.DataFrame:
     """
     Fetches perpetual swap futures OHLCV candles.
     Primary: Binance USD-M perpetuals; fallback: OKX, Bybit, then KuCoin.
     """
-    empty_df = pd.DataFrame(columns=["timestamp", "open", "close", "high", "low", "volume"])
     binance_sym = _binance_symbol(symbol)
     swap_id = _to_okx_swap(symbol)
     bybit_sym = _to_bybit_linear(symbol)
+    errors: List[str] = []
 
-    for fn, arg in (
-        (_binance_candles, binance_sym),
-        (_okx_candles, swap_id),
-        (_bybit_candles, bybit_sym),
+    for provider, fn, arg in (
+        ("Binance USD-M", _binance_candles, binance_sym),
+        ("OKX", _okx_candles, swap_id),
+        ("Bybit", _bybit_candles, bybit_sym),
     ):
         try:
             df = fn(arg, tf_label, limit)
             if df is not None and not df.empty:
-                return df
-        except Exception:
-            pass
+                normalized = _normalize_candles(df, limit, provider)
+                normalized.attrs["fallback_errors"] = list(errors)
+                return normalized
+            errors.append(f"{provider}: no candle data")
+        except Exception as exc:
+            errors.append(f"{provider}: {exc}")
 
     kc_type = {"1H": "1hour", "2H": "2hour", "4H": "4hour", "1D": "1day"}.get(tf_label, "1hour")
     try:
@@ -232,32 +298,45 @@ def fetch_perp_klines(symbol: str, tf_label: str, limit: int = 250) -> pd.DataFr
                 }
                 for item in raw[:limit]
             ]
-            return pd.DataFrame(rows).sort_values("timestamp").reset_index(drop=True)
-    except Exception:
-        pass
+            return _normalize_candles(pd.DataFrame(rows), limit, "KuCoin")
+        errors.append("KuCoin: no candle data")
+    except Exception as exc:
+        errors.append(f"KuCoin: {exc}")
 
-    return empty_df
+    raise MarketDataError(
+        f"No perpetual candles for {_binance_symbol(symbol)} {tf_label} from Binance USD-M or fallbacks "
+        f"({'; '.join(errors)})"
+    )
 
 
-def fetch_kucoin_klines(symbol: str, tf_label: str, limit: int = 250) -> pd.DataFrame:
+def fetch_kucoin_klines(symbol: str, tf_label: str, limit: int = 500) -> pd.DataFrame:
     return fetch_perp_klines(symbol, tf_label, limit=limit)
 
 
 @st.cache_data(ttl=15, show_spinner=False)
-def fetch_perp_last_price(symbol: str) -> Optional[float]:
+def fetch_perp_last_price(symbol: str, refresh_generation: int = 0) -> Optional[float]:
     binance_sym = _binance_symbol(symbol)
-    try:
-        resp = requests.get(
-            f"{BINANCE_BASE_URL}/fapi/v1/ticker/price",
-            params={"symbol": binance_sym},
-            timeout=6,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if data.get("price") is not None:
-            return float(data["price"])
-    except Exception:
-        pass
+    errors: List[str] = []
+    for endpoint, label, price_key in (
+        ("/fapi/v1/ticker/price", "last", "price"),
+        ("/fapi/v1/premiumIndex", "mark", "markPrice"),
+    ):
+        try:
+            resp = requests.get(
+                f"{BINANCE_BASE_URL}{endpoint}",
+                params={"symbol": binance_sym},
+                timeout=6,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            if isinstance(data, dict) and data.get("code") is not None and data.get("msg"):
+                raise MarketDataError(f"Binance USD-M {label} API error for {binance_sym}: {data['msg']}")
+            price = float(data[price_key])
+            if np.isfinite(price) and price > 0:
+                return price
+            errors.append(f"Binance USD-M {label}: invalid price")
+        except Exception as exc:
+            errors.append(f"Binance USD-M {label}: {exc}")
 
     swap_id = _to_okx_swap(symbol)
     try:
@@ -269,9 +348,12 @@ def fetch_perp_last_price(symbol: str) -> Optional[float]:
         resp.raise_for_status()
         data = resp.json().get("data") or []
         if data and data[0].get("last") is not None:
-            return float(data[0]["last"])
-    except Exception:
-        pass
+            price = float(data[0]["last"])
+            if np.isfinite(price) and price > 0:
+                return price
+        errors.append("OKX last: no valid price")
+    except Exception as exc:
+        errors.append(f"OKX last: {exc}")
 
     bybit_sym = _to_bybit_linear(symbol)
     try:
@@ -283,11 +365,40 @@ def fetch_perp_last_price(symbol: str) -> Optional[float]:
         resp.raise_for_status()
         items = ((resp.json().get("result") or {}).get("list")) or []
         if items and items[0].get("lastPrice") is not None:
-            return float(items[0]["lastPrice"])
-    except Exception:
-        pass
+            price = float(items[0]["lastPrice"])
+            if np.isfinite(price) and price > 0:
+                return price
+        errors.append("Bybit last: no valid price")
+    except Exception as exc:
+        errors.append(f"Bybit last: {exc}")
 
-    return None
+    raise MarketDataError(f"No perpetual price for {binance_sym} ({'; '.join(errors)})")
+
+
+def print_perp_market_data_diagnostic(
+    symbol: str,
+    timeframe: str,
+    limit: int = 500,
+) -> Dict[str, object]:
+    candles = fetch_perp_klines(symbol, timeframe, limit=limit)
+    latest_price = fetch_perp_last_price(symbol)
+    first_timestamp = candles["timestamp"].iloc[0].isoformat() if not candles.empty else None
+    last_timestamp = candles["timestamp"].iloc[-1].isoformat() if not candles.empty else None
+    diagnostic: Dict[str, object] = {
+        "symbol": _binance_symbol(symbol),
+        "timeframe": timeframe,
+        "fetch_count": len(candles),
+        "first_timestamp": first_timestamp,
+        "last_timestamp": last_timestamp,
+        "latest_price": latest_price,
+        "source": candles.attrs.get("source", "unknown"),
+    }
+    print(
+        f"{diagnostic['symbol']} {timeframe}: fetched={diagnostic['fetch_count']} "
+        f"first={first_timestamp} last={last_timestamp} latest_price={latest_price} "
+        f"source={diagnostic['source']}"
+    )
+    return diagnostic
 
 
 def fetch_kucoin_last_price(symbol: str) -> Optional[float]:
