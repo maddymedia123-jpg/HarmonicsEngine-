@@ -352,22 +352,49 @@ def render_pattern_mapping_chart(
 
 
 if "storage_ready" not in st.session_state:
-    init_storage()
+    try:
+        init_storage()
+    except Exception as exc:
+        st.warning(f"Storage initialization failed; scanning will continue: {exc}")
     st.session_state.storage_ready = True
 if "scan_refresh_generation" not in st.session_state:
     st.session_state.scan_refresh_generation = 0
 if "watchlist" not in st.session_state:
     st.session_state.watchlist = list(DEFAULT_PERP_SYMBOLS)
 if "active_trades" not in st.session_state:
-    st.session_state.active_trades = load_active_trades()
+    try:
+        st.session_state.active_trades = load_active_trades()
+    except Exception as exc:
+        st.session_state.active_trades = []
+        st.warning(f"Active-trade storage read failed; continuing without saved trades: {exc}")
 if "logbook" not in st.session_state:
-    st.session_state.logbook = load_logbook()
+    try:
+        st.session_state.logbook = load_logbook()
+    except Exception as exc:
+        st.session_state.logbook = []
+        st.warning(f"Logbook storage read failed; continuing with an empty logbook: {exc}")
 if "ai_summaries" not in st.session_state:
-    st.session_state.ai_summaries = load_saved_summaries()
+    try:
+        st.session_state.ai_summaries = load_saved_summaries()
+    except Exception as exc:
+        st.session_state.ai_summaries = {}
+        st.warning(f"Saved-summary storage read failed: {exc}")
 if "audit_logs" not in st.session_state:
-    st.session_state.audit_logs = load_audit_logs()
+    try:
+        st.session_state.audit_logs = load_audit_logs()
+    except Exception as exc:
+        st.session_state.audit_logs = []
+        st.warning(f"Audit-log storage read failed: {exc}")
 if "show_summary_toggle" not in st.session_state:
     st.session_state.show_summary_toggle = True
+
+
+def _persist_active_trades_safely() -> None:
+    try:
+        save_active_trades(st.session_state.active_trades)
+    except Exception as exc:
+        st.warning(f"Active-trade storage write failed; in-session trades are retained: {exc}")
+
 
 with st.sidebar:
     st.header("Swap Futures Watchlist & Timeframes")
@@ -518,6 +545,7 @@ scan_errors: List[str] = []
 for tf in selected_tfs:
     for sym in symbols_list:
         coin = clean_coin_name(sym)
+        scan_error: Optional[str] = None
         try:
             b_df_error: Optional[Exception] = None
             try:
@@ -577,17 +605,35 @@ for tf in selected_tfs:
                 st.info(f"{coin} {tf}: {len(df)} candles available from {df.attrs.get('source', 'selected feed')}.")
             source_used_by_coin[coin] = str(df.attrs.get("source", source_used_by_coin.get(coin, "Swap")))
         except Exception as exc:
+            scan_error = f"{coin} {tf}: {exc}"
             st.warning(f"Swap fetch issue for {coin} ({tf}): {exc}")
-            scan_errors.append(f"{coin} {tf}: {exc}")
+            scan_errors.append(scan_error)
             df = pd.DataFrame()
         df_lookup[(coin, tf)] = df
         scan_result = run_bat_engine(df, sym, coin, tf, params)
         if df.empty:
-            scan_result.status_desc = f"DATA ERROR: {scan_errors[-1].split(': ', 1)[-1]}"
-            scan_result.error_msg = scan_errors[-1]
+            scan_error = scan_error or f"{coin} {tf}: no usable candle data returned"
+            scan_result.status_desc = f"DATA ERROR: {scan_error.partition(': ')[2]}"
+            scan_result.error_msg = scan_error
         results.append(scan_result)
 
 results = enrich_multi_timeframe_context(results)
+ready_count = sum(result.state == 1 for result in results)
+confirmed_count = sum(result.state == 2 for result in results)
+st.info(
+    f"Scan complete · {len(results)} results · READY TO BE: {ready_count} · "
+    f"CONFIRMED: {confirmed_count} · Errors: {len(scan_errors)}"
+)
+if scan_errors:
+    visible_errors = " | ".join(scan_errors[:3])
+    remaining = len(scan_errors) - min(len(scan_errors), 3)
+    st.warning(
+        f"Scan issues: {visible_errors}"
+        + (f" | and {remaining} more (see details below)" if remaining else "")
+    )
+    with st.expander(f"All scan errors ({len(scan_errors)})"):
+        for error in scan_errors:
+            st.write(error)
 
 try:
     st.session_state.logbook = record_generated_signals(st.session_state.logbook, results)
@@ -687,7 +733,7 @@ for trade in st.session_state.active_trades:
     surviving_trades.append(trade)
 
 st.session_state.active_trades = surviving_trades
-save_active_trades(st.session_state.active_trades)
+_persist_active_trades_safely()
 
 try:
     st.session_state.logbook = sync_logbook_outcomes(
@@ -1011,7 +1057,7 @@ def _render_active_monitor_body() -> None:
                                     for t in st.session_state.active_trades
                                     if not (t["coin"] == coin and t["timeframe"] == tf and t["pattern_type"] == direction)
                                 ]
-                                save_active_trades(st.session_state.active_trades)
+                                _persist_active_trades_safely()
                                 st.rerun()
 
                         has_sum = s_key in st.session_state.ai_summaries
@@ -1056,18 +1102,16 @@ pattern_tabs = st.tabs(["Bat Pattern", "More Patterns (Soon)"])
 with pattern_tabs[0]:
     col_ready, col_conf = st.columns(2)
 
-    ready_by_key = {
-        (result.coin, result.timeframe): result
-        for result in results
-        if result.state == 1 and result.timeframe in selected_tfs
-    }
-    confirmed_by_key = {
-        (result.coin, result.timeframe): result
-        for result in results
-        if result.state == 2 and result.timeframe in selected_tfs
-    }
-    ready_items = list(ready_by_key.values())
-    conf_items = list(confirmed_by_key.values())
+    panel_results_by_key: Dict[Tuple[str, str], BatScanResult] = {}
+    for result in results:
+        if result.timeframe not in selected_tfs or result.state not in (1, 2):
+            continue
+        key = (result.coin, result.timeframe)
+        existing = panel_results_by_key.get(key)
+        if existing is None or result.state > existing.state:
+            panel_results_by_key[key] = result
+    ready_items = [result for result in panel_results_by_key.values() if result.state == 1]
+    conf_items = [result for result in panel_results_by_key.values() if result.state == 2]
 
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")
@@ -1150,7 +1194,7 @@ with pattern_tabs[0]:
                         new_trade["sl_action_note"] = s_note
 
                         st.session_state.active_trades.append(new_trade)
-                        save_active_trades(st.session_state.active_trades)
+                        _persist_active_trades_safely()
                         try:
                             st.session_state.logbook = sync_logbook_outcomes(
                                 st.session_state.logbook,
