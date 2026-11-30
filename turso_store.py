@@ -90,6 +90,7 @@ def init_storage() -> None:
         [
             {"sql": "CREATE TABLE IF NOT EXISTS active_trades (id TEXT PRIMARY KEY, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS signal_logbook (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
+            {"sql": "CREATE TABLE IF NOT EXISTS scan_heartbeats (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS ai_summaries (cache_key TEXT PRIMARY KEY, coin TEXT, timeframe TEXT, summary TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS discord_events (event_key TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
@@ -130,20 +131,53 @@ def _persist_logbook(records: List[Dict[str, Any]]) -> None:
     trimmed = records[:500]
     _write_json("signal_logbook", trimmed)
     if trimmed:
-        top = trimmed[0]
-        rec_id = f"{top.get('coin','')}_{top.get('timeframe','')}_{top.get('pattern_type','')}_{top.get('ts_epoch','')}"
         _exec_turso(
             [
                 {
                     "sql": "INSERT OR REPLACE INTO signal_logbook (id, ts_epoch, payload) VALUES (?, ?, ?)",
                     "args": [
-                        {"type": "text", "value": rec_id},
-                        {"type": "float", "value": float(top.get("ts_epoch", datetime.now(PKT_TZ).timestamp()))},
-                        {"type": "text", "value": json.dumps(top, default=str)},
+                        {
+                            "type": "text",
+                            "value": "_".join(
+                                str(record.get(key, ""))
+                                for key in ("coin", "timeframe", "pattern_type", "status_label", "entry_d", "ts_epoch")
+                            ),
+                        },
+                        {"type": "float", "value": float(record.get("ts_epoch", datetime.now(PKT_TZ).timestamp()))},
+                        {"type": "text", "value": json.dumps(record, default=str)},
                     ],
                 }
+                for record in trimmed
             ]
         )
+
+
+def record_scan_heartbeat(scan_data: Dict[str, Any]) -> Dict[str, Any]:
+    now_dt = datetime.now(PKT_TZ)
+    heartbeat = {
+        "ts_epoch": now_dt.timestamp(),
+        "timestamp_pkt": now_dt.strftime("%Y-%m-%d %H:%M:%S PKT"),
+        **scan_data,
+    }
+    heartbeats = _read_json("scan_heartbeats", [])
+    if not isinstance(heartbeats, list):
+        heartbeats = []
+    heartbeats.insert(0, heartbeat)
+    heartbeats = heartbeats[:500]
+    _write_json("scan_heartbeats", heartbeats)
+    _exec_turso(
+        [
+            {
+                "sql": "INSERT OR REPLACE INTO scan_heartbeats (id, ts_epoch, payload) VALUES (?, ?, ?)",
+                "args": [
+                    {"type": "text", "value": f"scan_{heartbeat['ts_epoch']:.6f}"},
+                    {"type": "float", "value": heartbeat["ts_epoch"]},
+                    {"type": "text", "value": json.dumps(heartbeat, default=str)},
+                ],
+            }
+        ]
+    )
+    return heartbeat
 
 
 def record_generated_signals(existing_logbook: List[Dict[str, Any]], results: List[Any]) -> List[Dict[str, Any]]:
@@ -259,6 +293,8 @@ def sync_logbook_outcomes(
             new_outcome = "SL HIT"
         elif tp2_hit:
             new_outcome = "TP2 HIT"
+        elif tp3_hit:
+            new_outcome = "TP3 HIT"
         elif tp1_hit:
             new_outcome = "TP1 HIT"
         else:

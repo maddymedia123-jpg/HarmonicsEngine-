@@ -8,6 +8,7 @@ import pandas as pd
 import requests
 import streamlit as st
 
+BINANCE_BASE_URL = "https://fapi.binance.com"
 OKX_BASE_URL = "https://www.okx.com"
 BYBIT_BASE_URL = "https://api.bybit.com"
 KUCOIN_BASE_URL = "https://api.kucoin.com"
@@ -34,6 +35,13 @@ TV_INTERVAL_MAP: Dict[str, str] = {
     "2H": "120",
     "4H": "240",
     "1D": "1D",
+}
+
+BINANCE_INTERVAL_MAP: Dict[str, str] = {
+    "1H": "1h",
+    "2H": "2h",
+    "4H": "4h",
+    "1D": "1d",
 }
 
 DEFAULT_PERP_SYMBOLS: List[str] = [
@@ -101,6 +109,35 @@ def _to_bybit_linear(symbol: str) -> str:
     return to_perp_symbol(symbol).replace(".P", "")
 
 
+def _binance_symbol(symbol: str) -> str:
+    return to_perp_symbol(symbol).replace(".P", "")
+
+
+def _binance_candles(binance_sym: str, tf_label: str, limit: int) -> pd.DataFrame:
+    interval = BINANCE_INTERVAL_MAP.get(tf_label, "1h")
+    resp = requests.get(
+        f"{BINANCE_BASE_URL}/fapi/v1/klines",
+        params={"symbol": binance_sym, "interval": interval, "limit": min(limit, 1500)},
+        timeout=7,
+    )
+    resp.raise_for_status()
+    raw = resp.json()
+    if not raw:
+        return pd.DataFrame()
+    rows = [
+        {
+            "timestamp": pd.to_datetime(int(item[0]), unit="ms", utc=True),
+            "open": float(item[1]),
+            "high": float(item[2]),
+            "low": float(item[3]),
+            "close": float(item[4]),
+            "volume": float(item[5]),
+        }
+        for item in raw
+    ]
+    return pd.DataFrame(rows).sort_values("timestamp").tail(limit).reset_index(drop=True)
+
+
 def _okx_candles(inst_id: str, tf_label: str, limit: int) -> pd.DataFrame:
     okx_bar = {"1H": "1H", "2H": "2H", "4H": "4H", "1D": "1D"}.get(tf_label, "1H")
     resp = requests.get(
@@ -155,13 +192,18 @@ def _bybit_candles(bybit_sym: str, tf_label: str, limit: int) -> pd.DataFrame:
 def fetch_perp_klines(symbol: str, tf_label: str, limit: int = 250) -> pd.DataFrame:
     """
     Fetches perpetual swap futures OHLCV candles.
-    Primary: OKX USDT-SWAP; secondary: Bybit linear perpetuals; fallback: KuCoin.
+    Primary: Binance USD-M perpetuals; fallback: OKX, Bybit, then KuCoin.
     """
     empty_df = pd.DataFrame(columns=["timestamp", "open", "close", "high", "low", "volume"])
+    binance_sym = _binance_symbol(symbol)
     swap_id = _to_okx_swap(symbol)
     bybit_sym = _to_bybit_linear(symbol)
 
-    for fn, arg in ((_okx_candles, swap_id), (_bybit_candles, bybit_sym)):
+    for fn, arg in (
+        (_binance_candles, binance_sym),
+        (_okx_candles, swap_id),
+        (_bybit_candles, bybit_sym),
+    ):
         try:
             df = fn(arg, tf_label, limit)
             if df is not None and not df.empty:
@@ -203,6 +245,20 @@ def fetch_kucoin_klines(symbol: str, tf_label: str, limit: int = 250) -> pd.Data
 
 @st.cache_data(ttl=15, show_spinner=False)
 def fetch_perp_last_price(symbol: str) -> Optional[float]:
+    binance_sym = _binance_symbol(symbol)
+    try:
+        resp = requests.get(
+            f"{BINANCE_BASE_URL}/fapi/v1/ticker/price",
+            params={"symbol": binance_sym},
+            timeout=6,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if data.get("price") is not None:
+            return float(data["price"])
+    except Exception:
+        pass
+
     swap_id = _to_okx_swap(symbol)
     try:
         resp = requests.get(

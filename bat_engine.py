@@ -212,65 +212,67 @@ def run_bat_engine(
         cur_high = float(high[bar_idx])
         cur_low = float(low[bar_idx])
 
-        # Allow detecting a fresh X-A-B-C Bat pattern even while a prior setup is active
+        # Check all recent alternating pivot windows, not only the newest high/low pair.
         if internal_state in (0, 2, 3):
-            found_bull = False
-            if len(low_prc_arr) >= 2 and len(high_prc_arr) >= 2:
-                px_i, px_p = low_idx_arr[1], low_prc_arr[1]
-                pa_i, pa_p = high_idx_arr[1], high_prc_arr[1]
-                pb_i, pb_p = low_idx_arr[0], low_prc_arr[0]
-                pc_i, pc_p = high_idx_arr[0], high_prc_arr[0]
-                if px_i < pa_i < pb_i < pc_i:
-                    xa_h = pa_p - px_p
-                    b_ret = (pa_p - pb_p) / xa_h if xa_h != 0 else 0.0
-                    ab_h = pa_p - pb_p
-                    c_ret = (pc_p - pb_p) / ab_h if ab_h != 0 else 0.0
-                    if 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and pc_p < pa_p:
-                        cand_d = a_price if False else (a_price - (0.886 * xa_h))
-                        cand_sl = (a_price - (1.113 * xa_h)) - (cur_atr * atr_m)
-                        if not (internal_state == 2 and c_idx == pc_i and abs(d_price - cand_d) < 1e-12) and cur_low > cand_sl:
-                            internal_state = 1
-                            pattern_type = "BULLISH"
-                            error_msg = ""
-                            x_idx, x_price = px_i, px_p
-                            a_idx, a_price = pa_i, pa_p
-                            b_idx, b_price = pb_i, pb_p
-                            c_idx, c_price = pc_i, pc_p
-                            b_rsi = low_rsi_arr[0]
-                            tp1_hit = False
-                            tp2_hit = False
-                            d_price = cand_d
-                            price_sl = cand_sl
-                            price_tp1 = price_tp2 = price_tp3 = np.nan
-                            found_bull = True
+            pivots = sorted(
+                [(idx, "H", price, rsi_val) for idx, price, rsi_val in zip(high_idx_arr, high_prc_arr, high_rsi_arr)]
+                + [(idx, "L", price, rsi_val) for idx, price, rsi_val in zip(low_idx_arr, low_prc_arr, low_rsi_arr)],
+                key=lambda pivot: pivot[0],
+            )
+            candidates = []
+            for offset in range(len(pivots) - 3):
+                window = pivots[offset : offset + 4]
+                if any(window[i][0] >= window[i + 1][0] for i in range(3)):
+                    continue
+                x_pivot, a_pivot, b_pivot, c_pivot = window
+                if (x_pivot[1], a_pivot[1], b_pivot[1], c_pivot[1]) == ("L", "H", "L", "H"):
+                    xa_h = a_pivot[2] - x_pivot[2]
+                    b_ret = (a_pivot[2] - b_pivot[2]) / xa_h if xa_h != 0 else 0.0
+                    ab_h = a_pivot[2] - b_pivot[2]
+                    c_ret = (c_pivot[2] - b_pivot[2]) / ab_h if ab_h != 0 else 0.0
+                    valid = 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and c_pivot[2] < a_pivot[2]
+                    direction = "BULLISH"
+                elif (x_pivot[1], a_pivot[1], b_pivot[1], c_pivot[1]) == ("H", "L", "H", "L"):
+                    xa_h = x_pivot[2] - a_pivot[2]
+                    b_ret = (b_pivot[2] - a_pivot[2]) / xa_h if xa_h != 0 else 0.0
+                    ab_h = b_pivot[2] - a_pivot[2]
+                    c_ret = (b_pivot[2] - c_pivot[2]) / ab_h if ab_h != 0 else 0.0
+                    valid = 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and c_pivot[2] > a_pivot[2]
+                    direction = "BEARISH"
+                else:
+                    continue
+                if valid:
+                    candidates.append((window, direction, xa_h))
 
-            if not found_bull and len(high_prc_arr) >= 2 and len(low_prc_arr) >= 2:
-                px_i, px_p = high_idx_arr[1], high_prc_arr[1]
-                pa_i, pa_p = low_idx_arr[1], low_prc_arr[1]
-                pb_i, pb_p = high_idx_arr[0], high_prc_arr[0]
-                pc_i, pc_p = low_idx_arr[0], low_prc_arr[0]
-                if px_i < pa_i < pb_i < pc_i:
-                    xa_h = px_p - pa_p
-                    b_ret = (pb_p - pa_p) / xa_h if xa_h != 0 else 0.0
-                    ab_h = pb_p - pa_p
-                    c_ret = (pb_p - pc_p) / ab_h if ab_h != 0 else 0.0
-                    if 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and pc_p > pa_p:
-                        cand_d = a_price + (0.886 * xa_h)
-                        cand_sl = (a_price + (1.113 * xa_h)) + (cur_atr * atr_m)
-                        if not (internal_state == 2 and c_idx == pc_i and abs(d_price - cand_d) < 1e-12) and cur_high < cand_sl:
-                            internal_state = 1
-                            pattern_type = "BEARISH"
-                            error_msg = ""
-                            x_idx, x_price = px_i, px_p
-                            a_idx, a_price = pa_i, pa_p
-                            b_idx, b_price = pb_i, pb_p
-                            c_idx, c_price = pc_i, pc_p
-                            b_rsi = high_rsi_arr[0]
-                            tp1_hit = False
-                            tp2_hit = False
-                            d_price = cand_d
-                            price_sl = cand_sl
-                            price_tp1 = price_tp2 = price_tp3 = np.nan
+            if candidates:
+                candidate, direction, xa_h = candidates[-1]
+                x_pivot, a_pivot, b_pivot, c_pivot = candidate
+                cand_d = a_pivot[2] - (0.886 * xa_h) if direction == "BULLISH" else a_pivot[2] + (0.886 * xa_h)
+                cand_sl = (
+                    a_pivot[2] - (1.113 * xa_h) - (cur_atr * atr_m)
+                    if direction == "BULLISH"
+                    else a_pivot[2] + (1.113 * xa_h) + (cur_atr * atr_m)
+                )
+                invalid_side = cur_low <= cand_sl if direction == "BULLISH" else cur_high >= cand_sl
+                same_active_candidate = (
+                    internal_state in (2, 3)
+                    and c_idx == c_pivot[0]
+                    and abs(d_price - cand_d) < 1e-12
+                )
+                if not same_active_candidate and not invalid_side:
+                    internal_state = 1
+                    pattern_type = direction
+                    error_msg = ""
+                    x_idx, x_price = x_pivot[0], x_pivot[2]
+                    a_idx, a_price = a_pivot[0], a_pivot[2]
+                    b_idx, b_price = b_pivot[0], b_pivot[2]
+                    c_idx, c_price = c_pivot[0], c_pivot[2]
+                    b_rsi = b_pivot[3]
+                    tp1_hit = False
+                    tp2_hit = False
+                    d_price = cand_d
+                    price_sl = cand_sl
+                    price_tp1 = price_tp2 = price_tp3 = np.nan
 
         if internal_state == 1:
             if pattern_type == "BULLISH":

@@ -36,6 +36,7 @@ from turso_store import (
     load_logbook,
     load_saved_summaries,
     record_generated_signals,
+    record_scan_heartbeat,
     run_on_demand_trader_agent,
     save_active_trades,
     save_summary,
@@ -373,7 +374,7 @@ with st.sidebar:
     )
 
     st.divider()
-    st.subheader("Exchange Feed (Binance vs Gate.io)")
+    st.subheader("Exchange Feed (Binance USD-M vs Gate.io)")
     feed_mode = st.selectbox(
         "Data Source",
         options=["Binance Swap (Matches TV)", "Gate.io Swap", "Auto (Closest to Binance)"],
@@ -447,7 +448,7 @@ params = {
 }
 
 st.title("Harmonics Engine")
-st.caption("Pine v6 BatPattern engine on swap futures (Binance & Gate.io), auto-exit into backtest logbook on TP/SL hit, and master partner AI.")
+st.caption("Pine v6 BatPattern engine on Binance USD-M perpetuals (primary) with optional Gate.io feed, auto-exit into backtest logbook on TP/SL hit, and master partner AI.")
 
 coins_list = [clean_coin_name(s) for s in symbols_list]
 last_price_by_coin: Dict[str, Optional[float]] = {}
@@ -523,10 +524,20 @@ for r in results:
 
 results = deduped_results
 st.session_state.logbook = record_generated_signals(st.session_state.logbook, results)
+record_scan_heartbeat(
+    {
+        "symbols_count": len(symbols_list),
+        "timeframes": list(selected_tfs),
+        "result_count": len(results),
+        "ready_to_be_count": sum(1 for result in results if result.status_label == "READY TO BE"),
+        "confirmed_count": sum(1 for result in results if result.status_label == "CONFIRMED"),
+        "active_trade_count": len(st.session_state.active_trades),
+        "primary_feed": "Binance USD-M",
+    }
+)
 result_map: Dict[tuple, BatScanResult] = {(r.coin, r.timeframe): r for r in results}
 
 now_ts = datetime.now(PKT_TZ).timestamp()
-trades_changed = False
 surviving_trades: List[Dict[str, object]] = []
 
 for trade in st.session_state.active_trades:
@@ -559,29 +570,21 @@ for trade in st.session_state.active_trades:
         if direction == "BULLISH":
             if trade.get("tp1") is not None and live_price >= trade["tp1"] and not trade.get("tp1_hit"):
                 trade["tp1_hit"] = True
-                trades_changed = True
             if trade.get("tp2") is not None and live_price >= trade["tp2"] and not trade.get("tp2_hit"):
                 trade["tp2_hit"] = True
-                trades_changed = True
             if trade.get("tp3") is not None and live_price >= trade["tp3"] and not trade.get("tp3_hit"):
                 trade["tp3_hit"] = True
-                trades_changed = True
             if trade.get("sl") is not None and live_price <= trade["sl"]:
                 trade["sl_hit"] = True
-                trades_changed = True
         else:
             if trade.get("tp1") is not None and live_price <= trade["tp1"] and not trade.get("tp1_hit"):
                 trade["tp1_hit"] = True
-                trades_changed = True
             if trade.get("tp2") is not None and live_price <= trade["tp2"] and not trade.get("tp2_hit"):
                 trade["tp2_hit"] = True
-                trades_changed = True
             if trade.get("tp3") is not None and live_price <= trade["tp3"] and not trade.get("tp3_hit"):
                 trade["tp3_hit"] = True
-                trades_changed = True
             if trade.get("sl") is not None and live_price >= trade["sl"]:
                 trade["sl_hit"] = True
-                trades_changed = True
 
     all_tps_hit = bool(trade.get("tp1_hit") and trade.get("tp2_hit") and trade.get("tp3_hit"))
     sl_hit = bool(trade.get("sl_hit", False))
@@ -590,7 +593,6 @@ for trade in st.session_state.active_trades:
     if is_finished and not trade.get("closed_ts"):
         trade["closed_ts"] = now_ts
         trade["exit_reason"] = "TP HIT" if all_tps_hit else "SL HIT"
-        trades_changed = True
 
     sl_mode, active_sl_val, sl_action_note = evaluate_sl_and_tp_posture(trade)
     trade["sl_mode"] = sl_mode
@@ -600,14 +602,12 @@ for trade in st.session_state.active_trades:
     if is_finished:
         elapsed_hrs = (now_ts - float(trade.get("closed_ts", now_ts))) / 3600.0
         if elapsed_hrs > float(post_exit_grace_hrs):
-            trades_changed = True
             continue
 
     surviving_trades.append(trade)
 
-if len(surviving_trades) != len(st.session_state.active_trades) or trades_changed:
-    st.session_state.active_trades = surviving_trades
-    save_active_trades(st.session_state.active_trades)
+st.session_state.active_trades = surviving_trades
+save_active_trades(st.session_state.active_trades)
 
 st.session_state.logbook = sync_logbook_outcomes(
     st.session_state.logbook,
