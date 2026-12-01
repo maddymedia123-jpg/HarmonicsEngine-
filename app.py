@@ -2,15 +2,22 @@ from __future__ import annotations
 
 from datetime import datetime
 import re
+import time
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import requests
 import streamlit as st
 import streamlit.components.v1 as components
 
-from bat_engine import BatScanResult, enrich_multi_timeframe_context, run_bat_engine
+from bat_engine import (
+    BatScanResult,
+    calibrate_bat_result,
+    enrich_multi_timeframe_context,
+    run_bat_engine,
+    scale_bat_result_prices,
+    select_closest_exchange,
+)
 from market_data import (
     DEFAULT_PERP_SYMBOLS,
     MarketDataError,
@@ -20,10 +27,9 @@ from market_data import (
     TV_INTERVAL_MAP,
     clean_coin_name,
     compute_price_correlation,
-    fetch_gate_klines,
     fetch_liquidation_snapshot,
-    fetch_perp_klines,
-    fetch_perp_last_price,
+    fetch_binance_reference_price,
+    fetch_market_data_batch,
     fetch_web_reference_prices,
     format_eta_pkt,
     to_perp_symbol,
@@ -52,32 +58,38 @@ from turso_store import (
 
 st.set_page_config(page_title="Harmonics Engine — Bat Pattern", layout="wide")
 
-@st.cache_data(ttl=20)
-def fetch_gate_last_price(coin_or_sym: str, refresh_generation: int = 0) -> Optional[float]:
-    contract = f"{clean_coin_name(coin_or_sym).upper()}_USDT"
-    try:
-        resp = requests.get(
-            "https://api.gateio.ws/api/v4/futures/usdt/tickers",
-            params={"contract": contract},
-            timeout=6,
-        )
-        resp.raise_for_status()
-        data = resp.json()
-        if isinstance(data, list) and data:
-            val = data[0].get("last") or data[0].get("mark_price")
-            if val is not None:
-                price = float(val)
-                if np.isfinite(price) and price > 0:
-                    return price
-        raise MarketDataError(f"Gate.io returned no valid live price for {contract}")
-    except Exception as exc:
-        raise MarketDataError(f"Gate.io live price request failed for {contract}: {exc}") from exc
-
-
 def fmt_price(val: Optional[float]) -> str:
     if val is None or (isinstance(val, float) and np.isnan(val)):
         return "-"
     return f"${val:.6f}".rstrip("0").rstrip(".")
+
+
+def verification_caption(
+    exchanges: List[str],
+    closest_source: str,
+    spread_pct: Optional[float],
+    calibrated: bool,
+) -> str:
+    count = len(exchanges)
+    exchange_text = ", ".join(exchanges) if exchanges else "feed unavailable"
+    if closest_source == "Binance USD-M":
+        alignment = "Direct Binance figures"
+    elif calibrated:
+        alignment = "TPs/SL calibrated to Binance"
+    elif spread_pct is None:
+        alignment = "Binance reference unavailable; not calibrated"
+    else:
+        alignment = "not calibrated (spread exceeds 1.5%)"
+    spread_text = f"{spread_pct:.2f}% spread" if spread_pct is not None else "spread unavailable"
+    closest_text = (
+        f"Closest to Binance: {closest_source} ({spread_text})"
+        if count > 1
+        else f"Closest to Binance ({spread_text})"
+    )
+    return (
+        f"Verified from {count} exchange{'s' if count != 1 else ''} ({exchange_text}) · "
+        f"{closest_text} · {alignment}"
+    )
 
 
 def format_tf_counts(items: List[BatScanResult], tfs: List[str]) -> str:
@@ -459,12 +471,8 @@ with st.sidebar:
         ]
 
     st.divider()
-    st.subheader("Exchange Feed (Binance USD-M vs Gate.io)")
-    feed_mode = st.selectbox(
-        "Data Source",
-        options=["Binance Swap (Matches TV)", "Gate.io Swap", "Auto (Closest to Binance)"],
-        index=0,
-    )
+    st.subheader("Multi-Exchange Feed")
+    st.caption("OKX, Gate.io, KuCoin, and Binance USD-M are cross-checked; the closest feed to Binance is selected automatically.")
     post_exit_grace_hrs = st.slider(
         "Keep closed trade (TP/SL hit) before exit (hrs)",
         min_value=0.0,
@@ -536,45 +544,14 @@ params = {
 }
 
 st.title("Harmonics Engine")
-st.caption("Pine v6 BatPattern engine on Binance USD-M perpetuals (primary) with optional Gate.io feed, auto-exit into backtest logbook on TP/SL hit, and master partner AI.")
+st.caption("Pine v6 BatPattern engine with cross-verified swap feeds, Binance-aligned trade levels, auto-exit into the backtest logbook, and master partner AI.")
 
 coins_list = [clean_coin_name(s) for s in symbols_list]
 last_price_by_coin: Dict[str, Optional[float]] = {}
 source_used_by_coin: Dict[str, str] = {}
 gate_diff_pct_by_coin: Dict[str, Optional[float]] = {}
 scan_errors: List[str] = list(startup_errors)
-
-for sym in symbols_list:
-    coin = clean_coin_name(sym)
-    try:
-        b_price = fetch_perp_last_price(sym, refresh_generation=scan_refresh_generation)
-    except MarketDataError as exc:
-        b_price = None
-        scan_errors.append(f"{coin}: Binance USD-M live price unavailable: {exc}")
-    g_price: Optional[float] = None
-    if feed_mode != "Binance Swap (Matches TV)":
-        try:
-            g_price = fetch_gate_last_price(coin, refresh_generation=scan_refresh_generation)
-        except MarketDataError:
-            g_price = None
-    diff_pct: Optional[float] = None
-    if isinstance(b_price, (int, float)) and isinstance(g_price, (int, float)) and b_price > 0:
-        diff_pct = abs(g_price - b_price) / b_price * 100.0
-    gate_diff_pct_by_coin[coin] = diff_pct
-
-    if feed_mode == "Gate.io Swap":
-        last_price_by_coin[coin] = g_price if g_price is not None else b_price
-        source_used_by_coin[coin] = "Gate.io" if g_price is not None else "Binance"
-    elif feed_mode == "Binance Swap (Matches TV)":
-        last_price_by_coin[coin] = b_price
-        source_used_by_coin[coin] = "Binance"
-    else:
-        if g_price is not None and (b_price is None or (diff_pct is not None and diff_pct <= 0.35)):
-            last_price_by_coin[coin] = g_price
-            source_used_by_coin[coin] = "Gate.io (Close)"
-        else:
-            last_price_by_coin[coin] = b_price if b_price is not None else g_price
-            source_used_by_coin[coin] = "Binance"
+feed_mode = "Auto (Closest to Binance)"
 
 results: List[BatScanResult] = []
 df_lookup: Dict[tuple, pd.DataFrame] = {}
@@ -590,88 +567,52 @@ def _record_provider_success(provider: str) -> None:
     counts["success"] += 1
 
 
-def _record_provider_error(error_text: str, coin: str, timeframe: str) -> None:
-    matches = list(re.finditer(r"(Binance USD-M|Bybit|OKX|KuCoin|Gate\.io): ([^;)\n]+)", error_text))
-    for match in matches:
-        provider, reason = match.groups()
-        counts = provider_summary.setdefault(provider, {"success": 0, "error": 0})
+minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
+target_list = [(sym, tf) for tf in selected_tfs for sym in symbols_list]
+exchange_frames, binance_references, batch_errors = fetch_market_data_batch(
+    target_list,
+    refresh_generation=scan_refresh_generation,
+    limit=500,
+    minimum_bars=minimum_history,
+)
+for batch_error in batch_errors:
+    scan_errors.append(batch_error)
+    match = re.search(r"(Binance USD-M|OKX|KuCoin|Gate\.io):", batch_error)
+    if match:
+        counts = provider_summary.setdefault(match.group(1), {"success": 0, "error": 0})
         counts["error"] += 1
-        provider_errors.append(f"{coin} {timeframe} {provider}: {reason.strip()}")
-    if not matches and "Gate.io" in error_text:
-        counts = provider_summary.setdefault("Gate.io", {"success": 0, "error": 0})
-        counts["error"] += 1
-        provider_errors.append(f"{coin} {timeframe} Gate.io: {error_text}")
+        provider_errors.append(batch_error)
+
+for (coin, timeframe), feeds in exchange_frames.items():
+    for provider in feeds:
+        _record_provider_success(provider)
+
+for coin in coins_list:
+    last_price_by_coin[coin] = binance_references.get(coin)
+    if last_price_by_coin[coin] is None:
+        scan_errors.append(f"{coin}: Binance USD-M live reference unavailable; Binance calibration is disabled.")
 
 for tf in selected_tfs:
     for sym in symbols_list:
         coin = clean_coin_name(sym)
-        minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
         scan_error: Optional[str] = None
-        try:
-            b_df_error: Optional[Exception] = None
-            try:
-                b_df = fetch_perp_klines(
-                    sym,
-                    tf,
-                    limit=500,
-                    refresh_generation=scan_refresh_generation,
-                    minimum_bars=minimum_history,
-                )
-            except Exception as exc:
-                b_df = pd.DataFrame()
-                b_df_error = exc
-                _record_provider_error(str(exc), coin, tf)
-                scan_errors.append(f"{coin} {tf}: provider fetch failed: {exc}")
-            else:
-                if not b_df.empty:
-                    _record_provider_success(str(b_df.attrs.get("source", "Unknown provider")))
-                    for provider_issue in b_df.attrs.get("fallback_errors", []):
-                        _record_provider_error(str(provider_issue), coin, tf)
-                        scan_errors.append(f"{coin} {tf}: provider fallback: {provider_issue}")
-            g_df = pd.DataFrame()
-            if feed_mode != "Binance Swap (Matches TV)":
-                try:
-                    g_df = fetch_gate_klines(
-                        coin,
-                        tf,
-                        limit=500,
-                        refresh_generation=scan_refresh_generation,
-                        minimum_bars=minimum_history,
-                    )
-                    if not g_df.empty:
-                        _record_provider_success("Gate.io")
-                except MarketDataError as exc:
-                    _record_provider_error(str(exc), coin, tf)
-                    scan_errors.append(f"{coin} {tf}: {exc}")
-            if b_df.empty and g_df.empty and b_df_error is not None:
-                raise b_df_error
-            if feed_mode == "Gate.io Swap":
-                df = g_df if not g_df.empty else b_df
-            elif feed_mode == "Binance Swap (Matches TV)":
-                df = b_df
-            elif not g_df.empty and not b_df.empty:
-                b_last = float(b_df["close"].iloc[-1])
-                g_last = float(g_df["close"].iloc[-1])
-                df = g_df if b_last > 0 and abs(g_last - b_last) / b_last <= 0.35 else b_df
-            else:
-                df = g_df if not g_df.empty else b_df
-
-            if df.empty:
-                raise MarketDataError(f"No usable candles returned for {coin} {tf}")
-            if len(df) < minimum_history:
-                raise MarketDataError(
-                    f"Insufficient candle history for {coin} {tf}: {len(df)} bars returned"
-                )
-            source = str(df.attrs.get("source", "selected feed"))
+        feeds = exchange_frames.get((coin, tf), {})
+        binance_ref = binance_references.get(coin)
+        df, closest_source, verified_exchanges, spread_pct = select_closest_exchange(feeds, binance_ref)
+        if not df.empty:
             fetched_count += 1
-            source_counts[source] = source_counts.get(source, 0) + 1
-            source_used_by_coin[coin] = str(df.attrs.get("source", source_used_by_coin.get(coin, "Swap")))
-        except Exception as exc:
-            scan_error = f"{coin} {tf}: {exc}"
-            scan_errors.append(scan_error)
-            df = pd.DataFrame()
+            source_counts[closest_source or "Unknown"] = source_counts.get(closest_source or "Unknown", 0) + 1
+            if coin not in source_used_by_coin or source_used_by_coin[coin] == "Unavailable":
+                source_used_by_coin[coin] = closest_source or "Unknown"
+            if gate_diff_pct_by_coin.get(coin) is None and "Gate.io" in feeds and binance_ref:
+                gate_close = float(feeds["Gate.io"]["close"].iloc[-1])
+                gate_diff_pct_by_coin[coin] = abs(gate_close - binance_ref) / binance_ref * 100.0
+        elif coin not in source_used_by_coin:
+            source_used_by_coin[coin] = "Unavailable"
         df_lookup[(coin, tf)] = df
         try:
+            if df.empty:
+                raise MarketDataError(f"No usable swap candles returned for {coin} {tf}")
             scan_result = run_bat_engine(df, sym, coin, tf, params)
         except Exception as exc:
             scan_error = f"{coin} {tf}: Bat engine failed ({type(exc).__name__}): {exc}"
@@ -695,6 +636,13 @@ for tf in selected_tfs:
             scan_error = scan_error or f"{coin} {tf}: no usable candle data returned"
             scan_result.status_desc = f"DATA ERROR: {scan_error.partition(': ')[2]}"
             scan_result.error_msg = scan_error
+        scan_result.closest_source = closest_source or "Unavailable"
+        scan_result.verified_exchanges = verified_exchanges
+        scan_result.spread_pct = spread_pct
+        exchange_close = float(df["close"].iloc[-1]) if not df.empty else None
+        scan_result.binance_calibrated = calibrate_bat_result(scan_result, binance_ref, exchange_close)
+        if last_price_by_coin.get(coin) is None and exchange_close is not None:
+            last_price_by_coin[coin] = exchange_close
         results.append(scan_result)
 
 try:
@@ -775,6 +723,11 @@ for trade in st.session_state.active_trades:
         trade["bias_change_level"] = latest_scan.bias_change_level
         trade["mtf_notes"] = latest_scan.mtf_notes
         trade["tp_obstacle_note"] = latest_scan.tp_obstacle_note
+        if "verified_exchanges" not in trade:
+            trade["verified_exchanges"] = list(latest_scan.verified_exchanges)
+            trade["closest_source"] = latest_scan.closest_source
+            trade["spread_pct"] = latest_scan.spread_pct
+            trade["binance_calibrated"] = latest_scan.binance_calibrated
 
     if isinstance(live_price, (int, float)) and not trade.get("sl_hit", False):
         if direction == "BULLISH":
@@ -1085,6 +1038,14 @@ def _render_active_monitor_body() -> None:
                             st.markdown(f"**{direction}** · `{trade.get('sig_code', 'C')}` ({trade.get('conf_pct', 0.0):.0f}%)")
                             st.caption(f"Prob Score: **{trade.get('total_score', 0)}/100**")
                             st.caption(f"Feed: {source_used_by_coin.get(coin, 'Swap')}")
+                            st.caption(
+                                verification_caption(
+                                    list(trade.get("verified_exchanges", [])),
+                                    str(trade.get("closest_source", "Unknown")),
+                                    trade.get("spread_pct"),
+                                    bool(trade.get("binance_calibrated", False)),
+                                )
+                            )
                             st.caption("COMMITTED")
 
                         with c2:
@@ -1203,6 +1164,28 @@ with pattern_tabs[0]:
             "Check selected timeframes and scan diagnostics."
         )
 
+    def refresh_confirmed_signal(r: BatScanResult) -> None:
+        raw_df = df_lookup.get((r.coin, r.timeframe), pd.DataFrame())
+        if raw_df.empty:
+            raise MarketDataError(f"No exchange candle basis is available for {r.coin} {r.timeframe}")
+        exchange_close = float(raw_df["close"].iloc[-1])
+        fresh_reference = fetch_binance_reference_price(
+            r.coin,
+            refresh_generation=scan_refresh_generation,
+            cache_buster=time.time_ns(),
+        )
+        relative_difference = abs(fresh_reference - exchange_close) / exchange_close
+        if relative_difference > 0.015:
+            raise MarketDataError(
+                f"Fresh Binance spread is {relative_difference * 100:.3f}%, above the 1.5% calibration limit"
+            )
+        fresh_scale = fresh_reference / exchange_close
+        scale_bat_result_prices(r, fresh_scale / r.calibration_scale)
+        r.calibration_scale = fresh_scale
+        r.binance_calibrated = True
+        r.spread_pct = abs(exchange_close - fresh_reference) / fresh_reference * 100.0
+        last_price_by_coin[r.coin] = fresh_reference
+
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")
         st.caption(f"Timeframes: {format_tf_counts(items, selected_tfs)}")
@@ -1224,6 +1207,14 @@ with pattern_tabs[0]:
                     f"**Primary ATR SL:** `{fmt_price(r.sl)}` · "
                     f"**TP1:** `{fmt_price(r.tp1)}` · "
                     f"**TP2/3:** `{fmt_price(r.tp2)} / {fmt_price(r.tp3)}`"
+                )
+                st.caption(
+                    verification_caption(
+                        r.verified_exchanges,
+                        r.closest_source,
+                        r.spread_pct,
+                        r.binance_calibrated,
+                    )
                 )
                 if not is_committed_already and r.zone_low is not None and r.zone_high is not None:
                     st.caption(
@@ -1249,6 +1240,11 @@ with pattern_tabs[0]:
                     if is_committed_already:
                         st.success(f"Committed in Active Trades ({r.coin} [{r.timeframe}])")
                     elif st.button(f"Lock [{r.timeframe}] {r.coin} into Active Trades", key=f"lock_{r.coin}_{r.timeframe}_{r.pattern_type}_{idx}"):
+                        try:
+                            refresh_confirmed_signal(r)
+                        except Exception as exc:
+                            st.error(f"Cannot lock signal without fresh Binance calibration: {exc}")
+                            continue
                         new_trade: Dict[str, object] = {
                             "coin": r.coin,
                             "timeframe": r.timeframe,
@@ -1274,6 +1270,10 @@ with pattern_tabs[0]:
                             "tp2_hit": r.tp2_hit,
                             "tp3_hit": False,
                             "sl_hit": False,
+                            "closest_source": r.closest_source,
+                            "verified_exchanges": list(r.verified_exchanges),
+                            "spread_pct": r.spread_pct,
+                            "binance_calibrated": r.binance_calibrated,
                             "mtf_notes": r.mtf_notes,
                             "tp_obstacle_note": r.tp_obstacle_note,
                             "last_price": last_price_by_coin.get(r.coin) or r.last_close,
@@ -1336,29 +1336,22 @@ with ctl2:
 with ctl3:
     live_p_sel = last_price_by_coin.get(chart_coin)
     liq_info = fetch_liquidation_snapshot(chart_coin, live_p_sel)
-    g_diff = gate_diff_pct_by_coin.get(chart_coin)
-    diff_txt = f"Gate vs Binance diff: {g_diff:.3f}%" if isinstance(g_diff, (int, float)) else str(liq_info["liq_note"])
     st.metric(
         label=f"{chart_coin}USDT.P ({source_used_by_coin.get(chart_coin, 'Swap')})",
         value=fmt_price(live_p_sel),
-        delta=diff_txt,
     )
 
 selected_scan = result_map.get((chart_coin, chart_tf))
-selected_df = df_lookup.get((chart_coin, chart_tf), pd.DataFrame())
+selected_df = df_lookup.get((chart_coin, chart_tf), pd.DataFrame()).copy()
+if selected_scan is not None and selected_scan.binance_calibrated:
+    for price_column in ("open", "high", "low", "close"):
+        selected_df[price_column] = selected_df[price_column] * selected_scan.calibration_scale
 is_selected_committed = (chart_coin, chart_tf) in committed_keys
 
 ref_price, ref_series = fetch_web_reference_prices(chart_coin, chart_tf, limit=80)
 corr_info = compute_price_correlation(selected_df, ref_series)
 corr_val = corr_info.get("corr")
 spread_val = corr_info.get("spread_pct")
-
-st.caption(
-    f"Feed Correlation ({corr_info.get('label')}): "
-    f"**{corr_val if corr_val is not None else 'N/A'}** | "
-    f"Ref Swap/Price: **{fmt_price(ref_price)}** | "
-    f"Basis Spread: **{f'{spread_val:+.4f}%' if spread_val is not None else 'N/A'}**"
-)
 
 st.markdown("**1. Live TradingView Chart**")
 tv_sym = f"BINANCE:{to_perp_symbol(chart_coin).replace('.P', '')}.P"
@@ -1522,7 +1515,14 @@ with st.expander("System & Feed Diagnostics", expanded=False):
         f"providers=[{provider_status}] | issues={len(scan_errors)}"
     )
     st.write(f"Watchlist: {', '.join(symbols_list)}")
-    st.write(f"Refresh generation: {scan_refresh_generation} · Candle cache TTL: 25 seconds")
+    st.write(f"Refresh generation: {scan_refresh_generation} · Candle cache TTL: 30 seconds")
+    st.write(
+        f"Selected feed correlation: {corr_info.get('label')} "
+        f"({corr_val if corr_val is not None else 'N/A'}) · "
+        f"Reference: {fmt_price(ref_price)} · "
+        f"Basis spread: {f'{spread_val:+.4f}%' if spread_val is not None else 'N/A'} · "
+        f"Gate.io vs Binance: {f'{gate_diff_pct_by_coin.get(chart_coin):.3f}%' if gate_diff_pct_by_coin.get(chart_coin) is not None else 'N/A'}"
+    )
     st.write(
         "Engine states: "
         + " · ".join(f"{state}: {count}" for state, count in state_counts.items())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -12,6 +13,7 @@ BINANCE_BASE_URL = "https://fapi.binance.com"
 OKX_BASE_URL = "https://www.okx.com"
 BYBIT_BASE_URL = "https://api.bybit.com"
 KUCOIN_BASE_URL = "https://api.kucoin.com"
+KUCOIN_FUTURES_BASE_URL = "https://api-futures.kucoin.com"
 GATE_BASE_URL = "https://api.gateio.ws"
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
@@ -258,6 +260,83 @@ def _bybit_candles(bybit_sym: str, tf_label: str, limit: int) -> pd.DataFrame:
     return _normalize_candles(pd.DataFrame(rows), limit, "Bybit")
 
 
+def _kucoin_futures_candles(symbol: str, tf_label: str, limit: int) -> pd.DataFrame:
+    granularity = {"1H": 60, "2H": 120, "4H": 240, "1D": 1440}.get(tf_label)
+    if granularity is None:
+        raise MarketDataError(f"Unsupported KuCoin Futures timeframe: {tf_label}")
+    base = clean_coin_name(symbol).upper()
+    contract = f"{'XBT' if base == 'BTC' else base}USDTM"
+    end_time = int(datetime.now().timestamp() * 1000)
+    start_time = end_time - granularity * 60 * 1000 * (limit + 1)
+    resp = requests.get(
+        f"{KUCOIN_FUTURES_BASE_URL}/api/v1/kline/query",
+        params={
+            "symbol": contract,
+            "granularity": granularity,
+            "from": start_time,
+            "to": end_time,
+        },
+        timeout=7,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    if payload.get("code") != "200000":
+        raise MarketDataError(f"KuCoin Futures returned an API error for {contract}: {payload.get('msg')}")
+    raw = payload.get("data") or []
+    rows = []
+    for item in raw:
+        if not isinstance(item, list) or len(item) < 6:
+            raise MarketDataError(f"KuCoin Futures returned malformed candles for {contract}")
+        timestamp = int(item[0])
+        rows.append(
+            {
+                "timestamp": pd.to_datetime(timestamp, unit="ms" if timestamp > 10**12 else "s", utc=True),
+                "open": item[1],
+                "high": item[2],
+                "low": item[3],
+                "close": item[4],
+                "volume": item[5],
+            }
+        )
+    return _normalize_candles(pd.DataFrame(rows), limit, "KuCoin")
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_exchange_klines(
+    provider: str,
+    symbol: str,
+    tf_label: str,
+    limit: int = 500,
+    refresh_generation: int = 0,
+    minimum_bars: int = 1,
+) -> pd.DataFrame:
+    if minimum_bars < 1:
+        raise MarketDataError("Minimum candle history must be at least one bar")
+    fetchers = {
+        "Binance USD-M": lambda: _binance_candles(_binance_symbol(symbol), tf_label, limit),
+        "OKX": lambda: _okx_candles(_to_okx_swap(symbol), tf_label, limit),
+        "Gate.io": lambda: fetch_gate_klines(
+            symbol,
+            tf_label,
+            limit=limit,
+            refresh_generation=refresh_generation,
+            minimum_bars=minimum_bars,
+        ),
+        "KuCoin": lambda: _kucoin_futures_candles(symbol, tf_label, limit),
+    }
+    if provider not in fetchers:
+        raise MarketDataError(f"Unsupported exchange feed: {provider}")
+    frame = fetchers[provider]()
+    if frame is None or frame.empty:
+        raise MarketDataError(f"{provider} returned no candles for {symbol} {tf_label}")
+    normalized = _normalize_candles(frame, limit, provider)
+    if len(normalized) < minimum_bars:
+        raise MarketDataError(
+            f"{provider}: insufficient candle history ({len(normalized)} bars; need {minimum_bars})"
+        )
+    return normalized
+
+
 @st.cache_data(ttl=25, show_spinner=False)
 def fetch_perp_klines(
     symbol: str,
@@ -473,6 +552,37 @@ def fetch_perp_last_price(symbol: str, refresh_generation: int = 0) -> Optional[
     raise MarketDataError(f"No perpetual price for {binance_sym} ({'; '.join(errors)})")
 
 
+@st.cache_data(ttl=15, show_spinner=False)
+def fetch_binance_reference_price(
+    symbol: str,
+    refresh_generation: int = 0,
+    cache_buster: int = 0,
+) -> float:
+    binance_sym = _binance_symbol(symbol)
+    errors: List[str] = []
+    for endpoint, price_key in (
+        ("/fapi/v1/ticker/price", "price"),
+        ("/fapi/v1/premiumIndex", "markPrice"),
+    ):
+        try:
+            resp = requests.get(
+                f"{BINANCE_BASE_URL}{endpoint}",
+                params={"symbol": binance_sym},
+                timeout=6,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, dict) and payload.get("code") is not None and payload.get("msg"):
+                raise MarketDataError(str(payload["msg"]))
+            price = float(payload[price_key])
+            if np.isfinite(price) and price > 0:
+                return price
+            errors.append(f"{endpoint}: invalid price")
+        except Exception as exc:
+            errors.append(f"{endpoint}: {exc}")
+    raise MarketDataError(f"No live Binance USD-M reference price for {binance_sym} ({'; '.join(errors)})")
+
+
 def print_perp_market_data_diagnostic(
     symbol: str,
     timeframe: str,
@@ -529,6 +639,60 @@ def fetch_web_reference_prices(coin: str, tf_label: str = "1H", limit: int = 80)
         pass
 
     return None, []
+
+
+def fetch_market_data_batch(
+    targets: List[Tuple[str, str]],
+    refresh_generation: int = 0,
+    limit: int = 500,
+    minimum_bars: int = 1,
+) -> Tuple[Dict[Tuple[str, str], Dict[str, pd.DataFrame]], Dict[str, Optional[float]], List[str]]:
+    providers = ("Binance USD-M", "OKX", "Gate.io", "KuCoin")
+    frames: Dict[Tuple[str, str], Dict[str, pd.DataFrame]] = {}
+    references: Dict[str, Optional[float]] = {}
+    errors: List[str] = []
+    unique_targets = list(dict.fromkeys(targets))
+    coins = list(dict.fromkeys(clean_coin_name(symbol) for symbol, _ in unique_targets))
+    futures = {}
+
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        for symbol, timeframe in unique_targets:
+            key = (clean_coin_name(symbol), timeframe)
+            frames[key] = {}
+            for provider in providers:
+                future = executor.submit(
+                    fetch_exchange_klines,
+                    provider,
+                    symbol,
+                    timeframe,
+                    limit,
+                    refresh_generation,
+                    minimum_bars,
+                )
+                futures[future] = ("candles", key, provider)
+        for coin in coins:
+            future = executor.submit(
+                fetch_binance_reference_price,
+                coin,
+                refresh_generation,
+            )
+            futures[future] = ("reference", coin, "Binance USD-M")
+
+        for future in as_completed(futures):
+            task_type, target, provider = futures[future]
+            try:
+                data = future.result()
+                if task_type == "candles":
+                    frames[target][provider] = data
+                else:
+                    references[target] = float(data)
+            except Exception as exc:
+                if task_type == "reference":
+                    references[target] = None
+                errors.append(f"{target[0] if task_type == 'candles' else target} "
+                              f"{target[1] if task_type == 'candles' else ''} "
+                              f"{provider}: {exc}".strip())
+    return frames, references, errors
 
 
 def compute_price_correlation(df_primary: pd.DataFrame, ref_closes: List[float]) -> Dict[str, object]:
