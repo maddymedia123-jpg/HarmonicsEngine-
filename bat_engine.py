@@ -53,6 +53,92 @@ class BatScanResult:
     last_close: Optional[float] = None
     pivots: Dict[str, Tuple[int, float]] = field(default_factory=dict)
     leg_statuses: Dict[str, str] = field(default_factory=dict)
+    closest_source: str = "Unknown"
+    verified_exchanges: List[str] = field(default_factory=list)
+    spread_pct: Optional[float] = None
+    binance_calibrated: bool = False
+    calibration_scale: float = 1.0
+
+
+def select_closest_exchange(
+    exchange_frames: Dict[str, pd.DataFrame],
+    binance_ref: Optional[float],
+) -> Tuple[pd.DataFrame, Optional[str], List[str], Optional[float]]:
+    provider_order = ("Binance USD-M", "OKX", "Gate.io", "KuCoin")
+    verified = [
+        provider
+        for provider in provider_order
+        if provider in exchange_frames
+        and exchange_frames[provider] is not None
+        and not exchange_frames[provider].empty
+    ]
+    if not verified:
+        return pd.DataFrame(), None, [], None
+
+    if binance_ref is None or not np.isfinite(binance_ref) or binance_ref <= 0:
+        source = verified[0]
+        return exchange_frames[source], source, verified, None
+
+    candidates = []
+    for provider in verified:
+        close = float(exchange_frames[provider]["close"].iloc[-1])
+        if np.isfinite(close) and close > 0:
+            candidates.append((abs(close - binance_ref) / binance_ref * 100.0, provider))
+    if not candidates:
+        return pd.DataFrame(), None, verified, None
+    spread_pct, source = min(candidates, key=lambda item: (item[0], provider_order.index(item[1])))
+    return exchange_frames[source], source, verified, float(spread_pct)
+
+
+def calibrate_bat_result(
+    result: BatScanResult,
+    binance_ref: Optional[float],
+    exchange_close: Optional[float],
+) -> bool:
+    if (
+        binance_ref is None
+        or exchange_close is None
+        or not np.isfinite(binance_ref)
+        or not np.isfinite(exchange_close)
+        or binance_ref <= 0
+        or exchange_close <= 0
+    ):
+        return False
+    relative_difference = abs(binance_ref - exchange_close) / exchange_close
+    if not 0 < relative_difference <= 0.015:
+        return False
+    scale = binance_ref / exchange_close
+    scale_bat_result_prices(result, scale)
+    result.calibration_scale = scale
+    return True
+
+
+def scale_bat_result_prices(result: BatScanResult, scale: float) -> None:
+    price_fields = (
+        "entry_d",
+        "sl",
+        "secondary_sl",
+        "break_even_sl",
+        "tp1",
+        "tp2",
+        "tp3",
+        "optimal_zone_low",
+        "optimal_zone_high",
+        "nearest_support",
+        "nearest_resistance",
+        "bias_change_level",
+        "zone_low",
+        "zone_high",
+        "last_close",
+    )
+    for field_name in price_fields:
+        value = getattr(result, field_name)
+        if value is not None:
+            setattr(result, field_name, float(value) * scale)
+    result.pivots = {
+        name: (index, float(price) * scale)
+        for name, (index, price) in result.pivots.items()
+    }
 
 
 def _data_error_result(
