@@ -58,6 +58,7 @@ class BatScanResult:
     spread_pct: Optional[float] = None
     binance_calibrated: bool = False
     calibration_scale: float = 1.0
+    calibration_source: str = "Unavailable"
 
 
 def select_closest_exchange(
@@ -139,6 +140,39 @@ def scale_bat_result_prices(result: BatScanResult, scale: float) -> None:
         name: (index, float(price) * scale)
         for name, (index, price) in result.pivots.items()
     }
+
+
+def apply_live_reference_calibration(
+    result: BatScanResult,
+    reference_price: Optional[float],
+    reference_source: str,
+    exchange_close: Optional[float],
+) -> Optional[str]:
+    if (
+        reference_price is None
+        or exchange_close is None
+        or not np.isfinite(reference_price)
+        or not np.isfinite(exchange_close)
+        or reference_price <= 0
+        or exchange_close <= 0
+    ):
+        result.calibration_source = f"Scan feed: {result.closest_source} (reference unavailable)"
+        return "Live reference unavailable; the verified scan-feed Entry/SL/TP levels are being used."
+
+    scale = reference_price / exchange_close
+    if abs(scale - 1.0) <= 0.015:
+        scale_bat_result_prices(result, scale / result.calibration_scale)
+        result.calibration_scale = scale
+        result.binance_calibrated = True
+        result.spread_pct = abs(exchange_close - reference_price) / reference_price * 100.0
+        result.calibration_source = reference_source
+        return None
+
+    result.calibration_source = f"{reference_source} (scan levels retained; spread exceeds 1.5%)"
+    return (
+        f"Live reference from {reference_source} is more than 1.5% from the selected scan feed; "
+        "the verified scan-feed Entry/SL/TP levels are being used."
+    )
 
 
 def _data_error_result(

@@ -12,10 +12,10 @@ import streamlit.components.v1 as components
 
 from bat_engine import (
     BatScanResult,
+    apply_live_reference_calibration,
     calibrate_bat_result,
     enrich_multi_timeframe_context,
     run_bat_engine,
-    scale_bat_result_prices,
     select_closest_exchange,
 )
 from market_data import (
@@ -69,22 +69,30 @@ def verification_caption(
     closest_source: str,
     spread_pct: Optional[float],
     calibrated: bool,
+    calibration_source: str = "",
 ) -> str:
     count = len(exchanges)
     exchange_text = ", ".join(exchanges) if exchanges else "feed unavailable"
+    reference_label = (
+        calibration_source
+        if calibration_source and calibration_source != "Unavailable" and not calibration_source.startswith("Scan feed:")
+        else "live reference"
+    )
     if closest_source == "Binance USD-M":
         alignment = "Direct Binance figures"
     elif calibrated:
-        alignment = "TPs/SL calibrated to Binance"
+        alignment = f"TPs/SL calibrated to {reference_label}"
+    elif calibration_source.startswith("Scan feed:"):
+        alignment = "verified scan-feed levels retained"
     elif spread_pct is None:
-        alignment = "Binance reference unavailable; not calibrated"
+        alignment = "live reference unavailable; not calibrated"
     else:
         alignment = "not calibrated (spread exceeds 1.5%)"
     spread_text = f"{spread_pct:.2f}% spread" if spread_pct is not None else "spread unavailable"
     closest_text = (
-        f"Closest to Binance: {closest_source} ({spread_text})"
+        f"Closest to {reference_label}: {closest_source} ({spread_text})"
         if count > 1
-        else f"Closest to Binance ({spread_text})"
+        else f"Closest to {reference_label} ({spread_text})"
     )
     return (
         f"Verified from {count} exchange{'s' if count != 1 else ''} ({exchange_text}) · "
@@ -588,16 +596,17 @@ for (coin, timeframe), feeds in exchange_frames.items():
         _record_provider_success(provider)
 
 for coin in coins_list:
-    last_price_by_coin[coin] = binance_references.get(coin)
+    binance_ref, _ = binance_references.get(coin, (None, "Unavailable"))
+    last_price_by_coin[coin] = binance_ref
     if last_price_by_coin[coin] is None:
-        scan_errors.append(f"{coin}: Binance USD-M live reference unavailable; Binance calibration is disabled.")
+        scan_errors.append(f"{coin}: live reference unavailable from Binance and fallback sources.")
 
 for tf in selected_tfs:
     for sym in symbols_list:
         coin = clean_coin_name(sym)
         scan_error: Optional[str] = None
         feeds = exchange_frames.get((coin, tf), {})
-        binance_ref = binance_references.get(coin)
+        binance_ref, reference_source = binance_references.get(coin, (None, "Unavailable"))
         df, closest_source, verified_exchanges, spread_pct = select_closest_exchange(feeds, binance_ref)
         if not df.empty:
             fetched_count += 1
@@ -639,6 +648,7 @@ for tf in selected_tfs:
         scan_result.closest_source = closest_source or "Unavailable"
         scan_result.verified_exchanges = verified_exchanges
         scan_result.spread_pct = spread_pct
+        scan_result.calibration_source = reference_source
         exchange_close = float(df["close"].iloc[-1]) if not df.empty else None
         scan_result.binance_calibrated = calibrate_bat_result(scan_result, binance_ref, exchange_close)
         if last_price_by_coin.get(coin) is None and exchange_close is not None:
@@ -728,6 +738,8 @@ for trade in st.session_state.active_trades:
             trade["closest_source"] = latest_scan.closest_source
             trade["spread_pct"] = latest_scan.spread_pct
             trade["binance_calibrated"] = latest_scan.binance_calibrated
+        if "calibration_source" not in trade:
+            trade["calibration_source"] = latest_scan.calibration_source
 
     if isinstance(live_price, (int, float)) and not trade.get("sl_hit", False):
         if direction == "BULLISH":
@@ -1044,8 +1056,10 @@ def _render_active_monitor_body() -> None:
                                     str(trade.get("closest_source", "Unknown")),
                                     trade.get("spread_pct"),
                                     bool(trade.get("binance_calibrated", False)),
+                                    str(trade.get("calibration_source", "")),
                                 )
                             )
+                            st.caption(f"Calibration source: {trade.get('calibration_source', 'Unavailable')}")
                             st.caption("COMMITTED")
 
                         with c2:
@@ -1164,27 +1178,18 @@ with pattern_tabs[0]:
             "Check selected timeframes and scan diagnostics."
         )
 
-    def refresh_confirmed_signal(r: BatScanResult) -> None:
+    def refresh_confirmed_signal(r: BatScanResult) -> Optional[str]:
         raw_df = df_lookup.get((r.coin, r.timeframe), pd.DataFrame())
-        if raw_df.empty:
-            raise MarketDataError(f"No exchange candle basis is available for {r.coin} {r.timeframe}")
-        exchange_close = float(raw_df["close"].iloc[-1])
-        fresh_reference = fetch_binance_reference_price(
+        exchange_close = float(raw_df["close"].iloc[-1]) if not raw_df.empty else r.last_close
+        fresh_reference, reference_source = fetch_binance_reference_price(
             r.coin,
             refresh_generation=scan_refresh_generation,
             cache_buster=time.time_ns(),
         )
-        relative_difference = abs(fresh_reference - exchange_close) / exchange_close
-        if relative_difference > 0.015:
-            raise MarketDataError(
-                f"Fresh Binance spread is {relative_difference * 100:.3f}%, above the 1.5% calibration limit"
-            )
-        fresh_scale = fresh_reference / exchange_close
-        scale_bat_result_prices(r, fresh_scale / r.calibration_scale)
-        r.calibration_scale = fresh_scale
-        r.binance_calibrated = True
-        r.spread_pct = abs(exchange_close - fresh_reference) / fresh_reference * 100.0
-        last_price_by_coin[r.coin] = fresh_reference
+        note = apply_live_reference_calibration(r, fresh_reference, reference_source, exchange_close)
+        if fresh_reference is not None:
+            last_price_by_coin[r.coin] = fresh_reference
+        return note
 
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")
@@ -1214,8 +1219,11 @@ with pattern_tabs[0]:
                         r.closest_source,
                         r.spread_pct,
                         r.binance_calibrated,
+                        r.calibration_source,
                     )
                 )
+                if r.calibration_source:
+                    st.caption(f"Calibration source: {r.calibration_source}")
                 if not is_committed_already and r.zone_low is not None and r.zone_high is not None:
                     st.caption(
                         f"**Prime Reversal / Entry Zone:** {fmt_price(r.optimal_zone_low)} – {fmt_price(r.optimal_zone_high)} "
@@ -1241,10 +1249,13 @@ with pattern_tabs[0]:
                         st.success(f"Committed in Active Trades ({r.coin} [{r.timeframe}])")
                     elif st.button(f"Lock [{r.timeframe}] {r.coin} into Active Trades", key=f"lock_{r.coin}_{r.timeframe}_{r.pattern_type}_{idx}"):
                         try:
-                            refresh_confirmed_signal(r)
+                            calibration_note = refresh_confirmed_signal(r)
                         except Exception as exc:
-                            st.error(f"Cannot lock signal without fresh Binance calibration: {exc}")
-                            continue
+                            calibration_note = (
+                                f"Live reference refresh failed ({exc}); retaining verified scan-feed levels."
+                            )
+                        if calibration_note:
+                            st.info(calibration_note)
                         new_trade: Dict[str, object] = {
                             "coin": r.coin,
                             "timeframe": r.timeframe,
@@ -1274,6 +1285,7 @@ with pattern_tabs[0]:
                             "verified_exchanges": list(r.verified_exchanges),
                             "spread_pct": r.spread_pct,
                             "binance_calibrated": r.binance_calibrated,
+                            "calibration_source": r.calibration_source,
                             "mtf_notes": r.mtf_notes,
                             "tp_obstacle_note": r.tp_obstacle_note,
                             "last_price": last_price_by_coin.get(r.coin) or r.last_close,
