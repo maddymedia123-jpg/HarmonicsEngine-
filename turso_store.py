@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -79,9 +80,55 @@ def _exec_turso(statements: List[Dict[str, Any]]) -> bool:
     try:
         resp = requests.post(url, headers=headers, json={"requests": requests_body}, timeout=10)
         resp.raise_for_status()
+        response_data = resp.json()
+        for result in response_data.get("results", []):
+            if result.get("type") == "error" or result.get("error"):
+                logging.warning("Turso statement failed: %s", result.get("error", result))
+                return False
         return True
-    except Exception:
+    except Exception as exc:
+        logging.warning("Turso write failed; local storage remains available: %s", exc)
         return False
+
+
+def _query_turso(sql: str, args: Optional[List[Dict[str, Any]]] = None) -> Optional[List[Dict[str, Any]]]:
+    if not turso_configured():
+        return None
+    url = f"{_turso_http_url()}/v2/pipeline"
+    token = _get_secret("TURSO_AUTH_TOKEN", "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    requests_body = [
+        {"type": "execute", "stmt": {"sql": sql, "args": args or []}},
+        {"type": "close"},
+    ]
+    try:
+        resp = requests.post(url, headers=headers, json={"requests": requests_body}, timeout=10)
+        resp.raise_for_status()
+        response_data = resp.json()
+        for item in response_data.get("results", []):
+            if item.get("type") == "error" or item.get("error"):
+                logging.warning("Turso query failed: %s", item.get("error", item))
+                return None
+            query_result = ((item.get("response") or {}).get("result")) or {}
+            columns = [column.get("name", "") for column in query_result.get("cols", [])]
+            rows = query_result.get("rows", [])
+            decoded_rows = []
+            for row in rows:
+                decoded = [
+                    cell.get("value") if isinstance(cell, dict) else cell
+                    for cell in row
+                ]
+                decoded_rows.append(
+                    {columns[index]: value for index, value in enumerate(decoded) if index < len(columns)}
+                )
+            return decoded_rows
+        return []
+    except Exception as exc:
+        logging.warning("Turso query failed; local storage remains available: %s", exc)
+        return None
 
 
 def init_storage() -> None:
@@ -90,9 +137,51 @@ def init_storage() -> None:
         [
             {"sql": "CREATE TABLE IF NOT EXISTS active_trades (id TEXT PRIMARY KEY, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS signal_logbook (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
+            {"sql": "CREATE TABLE IF NOT EXISTS scan_heartbeats (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
+            {"sql": "CREATE TABLE IF NOT EXISTS app_settings (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"},
             {"sql": "CREATE TABLE IF NOT EXISTS ai_summaries (cache_key TEXT PRIMARY KEY, coin TEXT, timeframe TEXT, summary TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS discord_events (event_key TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
+        ]
+    )
+
+
+def load_scan_settings() -> Optional[Dict[str, Any]]:
+    if turso_configured():
+        rows = _query_turso(
+            "SELECT payload FROM app_settings WHERE id = ?",
+            [{"type": "text", "value": "global_scan_settings"}],
+        )
+        if rows:
+            try:
+                settings = json.loads(rows[0].get("payload") or "")
+                if isinstance(settings, dict):
+                    _write_json("scan_settings", settings)
+                    return settings
+            except (TypeError, ValueError) as exc:
+                logging.warning("Turso scan settings were invalid; trying local settings: %s", exc)
+
+    local_settings = _read_json("scan_settings", None)
+    return local_settings if isinstance(local_settings, dict) else None
+
+
+def save_scan_settings(watchlist: List[str], selected_timeframes: List[str]) -> bool:
+    settings = {
+        "watchlist": list(watchlist),
+        "selected_timeframes": list(selected_timeframes),
+    }
+    _write_json("scan_settings", settings)
+    if not turso_configured():
+        return False
+    return _exec_turso(
+        [
+            {
+                "sql": "INSERT OR REPLACE INTO app_settings (id, payload) VALUES (?, ?)",
+                "args": [
+                    {"type": "text", "value": "global_scan_settings"},
+                    {"type": "text", "value": json.dumps(settings)},
+                ],
+            }
         ]
     )
 
@@ -123,31 +212,75 @@ def save_active_trades(trades: List[Dict[str, Any]]) -> None:
 
 def load_logbook() -> List[Dict[str, Any]]:
     data = _read_json("signal_logbook", [])
-    return data if isinstance(data, list) else []
+    return [record for record in data if isinstance(record, dict)] if isinstance(data, list) else []
 
 
 def _persist_logbook(records: List[Dict[str, Any]]) -> None:
     trimmed = records[:500]
     _write_json("signal_logbook", trimmed)
-    if trimmed:
-        top = trimmed[0]
-        rec_id = f"{top.get('coin','')}_{top.get('timeframe','')}_{top.get('pattern_type','')}_{top.get('ts_epoch','')}"
-        _exec_turso(
-            [
-                {
-                    "sql": "INSERT OR REPLACE INTO signal_logbook (id, ts_epoch, payload) VALUES (?, ?, ?)",
-                    "args": [
-                        {"type": "text", "value": rec_id},
-                        {"type": "float", "value": float(top.get("ts_epoch", datetime.now(PKT_TZ).timestamp()))},
-                        {"type": "text", "value": json.dumps(top, default=str)},
-                    ],
-                }
-            ]
+    if not trimmed or not turso_configured():
+        return
+
+    now_epoch = datetime.now(PKT_TZ).timestamp()
+    statements = []
+    for record in trimmed:
+        try:
+            ts_epoch = float(record.get("ts_epoch", now_epoch))
+        except (TypeError, ValueError):
+            ts_epoch = now_epoch
+        statements.append(
+            {
+                "sql": "INSERT OR REPLACE INTO signal_logbook (id, ts_epoch, payload) VALUES (?, ?, ?)",
+                "args": [
+                    {
+                        "type": "text",
+                        "value": "_".join(
+                            str(record.get(key, ""))
+                            for key in ("coin", "timeframe", "pattern_type", "status_label", "entry_d", "ts_epoch")
+                        ),
+                    },
+                    {"type": "float", "value": ts_epoch},
+                    {"type": "text", "value": json.dumps(record, default=str)},
+                ],
+            }
         )
+    _exec_turso(statements)
+
+
+def record_scan_heartbeat(scan_data: Dict[str, Any]) -> Dict[str, Any]:
+    now_dt = datetime.now(PKT_TZ)
+    heartbeat = {
+        "ts_epoch": now_dt.timestamp(),
+        "timestamp_pkt": now_dt.strftime("%Y-%m-%d %H:%M:%S PKT"),
+        **scan_data,
+    }
+    heartbeats = _read_json("scan_heartbeats", [])
+    if not isinstance(heartbeats, list):
+        heartbeats = []
+    heartbeats.insert(0, heartbeat)
+    heartbeats = heartbeats[:500]
+    _write_json("scan_heartbeats", heartbeats)
+    _exec_turso(
+        [
+            {
+                "sql": "INSERT OR REPLACE INTO scan_heartbeats (id, ts_epoch, payload) VALUES (?, ?, ?)",
+                "args": [
+                    {"type": "text", "value": f"scan_{heartbeat['ts_epoch']:.6f}"},
+                    {"type": "float", "value": heartbeat["ts_epoch"]},
+                    {"type": "text", "value": json.dumps(heartbeat, default=str)},
+                ],
+            }
+        ]
+    )
+    return heartbeat
 
 
 def record_generated_signals(existing_logbook: List[Dict[str, Any]], results: List[Any]) -> List[Dict[str, Any]]:
-    records = list(existing_logbook) if isinstance(existing_logbook, list) else []
+    records = (
+        [record for record in existing_logbook if isinstance(record, dict)]
+        if isinstance(existing_logbook, list)
+        else []
+    )
     seen_keys = {
         f"{r.get('coin')}_{r.get('timeframe')}_{r.get('pattern_type')}_{r.get('status_label')}_{r.get('entry_d')}"
         for r in records
@@ -158,7 +291,14 @@ def record_generated_signals(existing_logbook: List[Dict[str, Any]], results: Li
     added = False
 
     for res in results:
-        status = getattr(res, "status_label", "IDLE")
+        state = getattr(res, "state", None)
+        if state is not None:
+            try:
+                status = {1: "READY TO BE", 2: "CONFIRMED"}.get(int(state), "IDLE")
+            except (TypeError, ValueError):
+                status = "IDLE"
+        else:
+            status = getattr(res, "status_label", "IDLE")
         if status not in ("READY TO BE", "CONFIRMED"):
             continue
         coin = getattr(res, "coin", "")
@@ -205,7 +345,13 @@ def sync_logbook_outcomes(
     active_trades: List[Dict[str, Any]],
     last_price_by_coin: Dict[str, Optional[float]],
 ) -> List[Dict[str, Any]]:
-    if not logbook:
+    if not isinstance(logbook, list) or not logbook:
+        _persist_logbook([])
+        return []
+
+    records = [record for record in logbook if isinstance(record, dict)]
+    if not records:
+        _persist_logbook([])
         return []
 
     updated = False
@@ -215,7 +361,7 @@ def sync_logbook_outcomes(
         for t in active_trades
     }
 
-    for rec in logbook:
+    for rec in records:
         coin = str(rec.get("coin", ""))
         tf = str(rec.get("timeframe", ""))
         ptype = str(rec.get("pattern_type", ""))
@@ -253,10 +399,12 @@ def sync_logbook_outcomes(
                     sl_hit = True
 
         all_tps_hit = tp1_hit and tp2_hit and tp3_hit
-        if all_tps_hit:
-            new_outcome = "TP HIT"
-        elif sl_hit:
+        if sl_hit:
             new_outcome = "SL HIT"
+        elif all_tps_hit:
+            new_outcome = "TP HIT"
+        elif tp3_hit:
+            new_outcome = "TP3 HIT"
         elif tp2_hit:
             new_outcome = "TP2 HIT"
         elif tp1_hit:
@@ -281,8 +429,8 @@ def sync_logbook_outcomes(
             updated = True
 
     if updated:
-        _persist_logbook(logbook)
-    return logbook
+        _persist_logbook(records)
+    return records
 
 
 def filter_logbook_records(records: List[Dict[str, Any]], horizon: str) -> List[Dict[str, Any]]:

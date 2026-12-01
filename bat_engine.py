@@ -55,6 +55,31 @@ class BatScanResult:
     leg_statuses: Dict[str, str] = field(default_factory=dict)
 
 
+def _data_error_result(
+    symbol: str,
+    coin: str,
+    timeframe: str,
+    message: str,
+    last_close: Optional[float] = None,
+) -> BatScanResult:
+    return BatScanResult(
+        symbol=symbol,
+        coin=coin,
+        timeframe=timeframe,
+        state=0,
+        status_label="IDLE",
+        status_desc=f"DATA ERROR: {message}",
+        error_msg=message,
+        sig_code="-",
+        pattern_type="",
+        overstretched=False,
+        conf_score=0,
+        conf_pct=0.0,
+        total_score=0,
+        last_close=last_close,
+    )
+
+
 def _pine_pivothigh(high: np.ndarray, left: int, right: int) -> List[int]:
     idxs: List[int] = []
     n = len(high)
@@ -122,22 +147,110 @@ def run_bat_engine(
     timeframe: str,
     params: Dict,
 ) -> BatScanResult:
-    if df is None or len(df) < max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5):
+    if not isinstance(df, pd.DataFrame):
+        return _data_error_result(symbol, coin, timeframe, "Expected a pandas DataFrame of OHLCV candles")
+
+    required_columns = ("high", "low", "close")
+    missing_columns = [column for column in required_columns if column not in df.columns]
+    if missing_columns:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Missing required candle columns: {', '.join(missing_columns)}",
+        )
+    if df.empty:
+        return _data_error_result(symbol, coin, timeframe, "No candle rows were returned")
+
+    numeric_columns = [*required_columns, *(["volume"] if "volume" in df.columns else [])]
+    normalized = df.copy()
+    try:
+        for column in numeric_columns:
+            normalized[column] = pd.to_numeric(normalized[column], errors="raise")
+        numeric_values = np.column_stack(
+            [normalized[column].to_numpy(dtype=float, na_value=np.nan) for column in numeric_columns]
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Non-numeric candle values in {column}: {exc}",
+        )
+    if not np.isfinite(numeric_values).all():
+        return _data_error_result(symbol, coin, timeframe, "Candle values contain NaN or infinity")
+    df = normalized
+
+    required_params = (
+        "pivot_left",
+        "pivot_right",
+        "rsi_len",
+        "stoch_len",
+        "smooth_k",
+        "smooth_d",
+        "trend_len",
+        "atr_len",
+        "atr_mult",
+        "sigma_len",
+        "sigma_mult",
+    )
+    if not isinstance(params, dict):
+        return _data_error_result(symbol, coin, timeframe, "Bat engine parameters must be a mapping")
+    missing_params = [key for key in required_params if key not in params]
+    if missing_params:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Missing required Bat engine parameters: {', '.join(missing_params)}",
+        )
+    integer_params = (
+        "pivot_left",
+        "pivot_right",
+        "rsi_len",
+        "stoch_len",
+        "smooth_k",
+        "smooth_d",
+        "trend_len",
+        "atr_len",
+        "sigma_len",
+    )
+    invalid_params = [
+        key
+        for key in integer_params
+        if isinstance(params[key], bool) or not isinstance(params[key], (int, np.integer))
+    ]
+    invalid_params.extend(
+        key
+        for key in ("atr_mult", "sigma_mult")
+        if isinstance(params[key], bool)
+        or not isinstance(params[key], (int, float, np.number))
+        or not np.isfinite(params[key])
+    )
+    if invalid_params:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Invalid Bat engine parameter types or values: {', '.join(invalid_params)}",
+        )
+    minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
+    if len(df) < minimum_history:
         return BatScanResult(
             symbol=symbol,
             coin=coin,
             timeframe=timeframe,
             state=0,
             status_label="IDLE",
-            status_desc="Hunting Waves",
-            error_msg="",
+            status_desc=f"INSUFFICIENT HISTORY: {len(df)} bars; need {minimum_history}",
+            error_msg=f"Insufficient candle history: {len(df)} bars; need {minimum_history}",
             sig_code="-",
             pattern_type="",
             overstretched=False,
             conf_score=0,
             conf_pct=0.0,
             total_score=0,
-            last_close=float(df["close"].iloc[-1]) if df is not None and len(df) > 0 else None,
+            last_close=float(df["close"].iloc[-1]),
         )
 
     high = df["high"].to_numpy(dtype=float)
@@ -187,6 +300,8 @@ def run_bat_engine(
     price_sl = price_tp1 = price_tp2 = price_tp3 = b_rsi = np.nan
     tp1_hit = False
     tp2_hit = False
+    active_candidate_key: Optional[Tuple[str, int, int, int, int]] = None
+    retired_candidate_keys = set()
 
     for bar_idx in range(len(df)):
         cand_idx = bar_idx - pv_r
@@ -212,74 +327,92 @@ def run_bat_engine(
         cur_high = float(high[bar_idx])
         cur_low = float(low[bar_idx])
 
-        # Allow detecting a fresh X-A-B-C Bat pattern even while a prior setup is active
-        if internal_state in (0, 2, 3):
-            found_bull = False
-            if len(low_prc_arr) >= 2 and len(high_prc_arr) >= 2:
-                px_i, px_p = low_idx_arr[1], low_prc_arr[1]
-                pa_i, pa_p = high_idx_arr[1], high_prc_arr[1]
-                pb_i, pb_p = low_idx_arr[0], low_prc_arr[0]
-                pc_i, pc_p = high_idx_arr[0], high_prc_arr[0]
-                if px_i < pa_i < pb_i < pc_i:
-                    xa_h = pa_p - px_p
-                    b_ret = (pa_p - pb_p) / xa_h if xa_h != 0 else 0.0
-                    ab_h = pa_p - pb_p
-                    c_ret = (pc_p - pb_p) / ab_h if ab_h != 0 else 0.0
-                    if 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and pc_p < pa_p:
-                        cand_d = a_price if False else (a_price - (0.886 * xa_h))
-                        cand_sl = (a_price - (1.113 * xa_h)) - (cur_atr * atr_m)
-                        if not (internal_state == 2 and c_idx == pc_i and abs(d_price - cand_d) < 1e-12) and cur_low > cand_sl:
-                            internal_state = 1
-                            pattern_type = "BULLISH"
-                            error_msg = ""
-                            x_idx, x_price = px_i, px_p
-                            a_idx, a_price = pa_i, pa_p
-                            b_idx, b_price = pb_i, pb_p
-                            c_idx, c_price = pc_i, pc_p
-                            b_rsi = low_rsi_arr[0]
-                            tp1_hit = False
-                            tp2_hit = False
-                            d_price = cand_d
-                            price_sl = cand_sl
-                            price_tp1 = price_tp2 = price_tp3 = np.nan
-                            found_bull = True
+        # Check all recent alternating pivot windows, not only the newest high/low pair.
+        if internal_state in (0, 3):
+            pivots = sorted(
+                [(idx, "H", price, rsi_val) for idx, price, rsi_val in zip(high_idx_arr, high_prc_arr, high_rsi_arr)]
+                + [(idx, "L", price, rsi_val) for idx, price, rsi_val in zip(low_idx_arr, low_prc_arr, low_rsi_arr)],
+                key=lambda pivot: pivot[0],
+            )
+            candidates = []
+            for offset in range(len(pivots) - 3):
+                window = pivots[offset : offset + 4]
+                if any(window[i][0] >= window[i + 1][0] for i in range(3)):
+                    continue
+                x_pivot, a_pivot, b_pivot, c_pivot = window
+                if (x_pivot[1], a_pivot[1], b_pivot[1], c_pivot[1]) == ("L", "H", "L", "H"):
+                    xa_h = a_pivot[2] - x_pivot[2]
+                    b_ret = (a_pivot[2] - b_pivot[2]) / xa_h if xa_h != 0 else 0.0
+                    ab_h = a_pivot[2] - b_pivot[2]
+                    c_ret = (c_pivot[2] - b_pivot[2]) / ab_h if ab_h != 0 else 0.0
+                    valid = 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and c_pivot[2] < a_pivot[2]
+                    direction = "BULLISH"
+                elif (x_pivot[1], a_pivot[1], b_pivot[1], c_pivot[1]) == ("H", "L", "H", "L"):
+                    xa_h = x_pivot[2] - a_pivot[2]
+                    b_ret = (b_pivot[2] - a_pivot[2]) / xa_h if xa_h != 0 else 0.0
+                    ab_h = b_pivot[2] - a_pivot[2]
+                    c_ret = (b_pivot[2] - c_pivot[2]) / ab_h if ab_h != 0 else 0.0
+                    valid = 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and c_pivot[2] > a_pivot[2]
+                    direction = "BEARISH"
+                else:
+                    continue
+                if valid:
+                    candidates.append((window, direction, xa_h))
 
-            if not found_bull and len(high_prc_arr) >= 2 and len(low_prc_arr) >= 2:
-                px_i, px_p = high_idx_arr[1], high_prc_arr[1]
-                pa_i, pa_p = low_idx_arr[1], low_prc_arr[1]
-                pb_i, pb_p = high_idx_arr[0], high_prc_arr[0]
-                pc_i, pc_p = low_idx_arr[0], low_prc_arr[0]
-                if px_i < pa_i < pb_i < pc_i:
-                    xa_h = px_p - pa_p
-                    b_ret = (pb_p - pa_p) / xa_h if xa_h != 0 else 0.0
-                    ab_h = pb_p - pa_p
-                    c_ret = (pb_p - pc_p) / ab_h if ab_h != 0 else 0.0
-                    if 0.382 <= b_ret <= 0.618 and c_ret >= 0.382 and pc_p > pa_p:
-                        cand_d = a_price + (0.886 * xa_h)
-                        cand_sl = (a_price + (1.113 * xa_h)) + (cur_atr * atr_m)
-                        if not (internal_state == 2 and c_idx == pc_i and abs(d_price - cand_d) < 1e-12) and cur_high < cand_sl:
-                            internal_state = 1
-                            pattern_type = "BEARISH"
-                            error_msg = ""
-                            x_idx, x_price = px_i, px_p
-                            a_idx, a_price = pa_i, pa_p
-                            b_idx, b_price = pb_i, pb_p
-                            c_idx, c_price = pc_i, pc_p
-                            b_rsi = high_rsi_arr[0]
-                            tp1_hit = False
-                            tp2_hit = False
-                            d_price = cand_d
-                            price_sl = cand_sl
-                            price_tp1 = price_tp2 = price_tp3 = np.nan
+            for candidate, direction, xa_h in reversed(candidates):
+                x_pivot, a_pivot, b_pivot, c_pivot = candidate
+                candidate_key = (
+                    direction,
+                    x_pivot[0],
+                    a_pivot[0],
+                    b_pivot[0],
+                    c_pivot[0],
+                )
+                if candidate_key in retired_candidate_keys:
+                    continue
+                cand_d = a_pivot[2] - (0.886 * xa_h) if direction == "BULLISH" else a_pivot[2] + (0.886 * xa_h)
+                cand_sl = (
+                    a_pivot[2] - (1.113 * xa_h) - (cur_atr * atr_m)
+                    if direction == "BULLISH"
+                    else a_pivot[2] + (1.113 * xa_h) + (cur_atr * atr_m)
+                )
+                invalid_side = (
+                    cur_high > a_pivot[2] or cur_low <= cand_sl
+                    if direction == "BULLISH"
+                    else cur_low < a_pivot[2] or cur_high >= cand_sl
+                )
+                if invalid_side:
+                    retired_candidate_keys.add(candidate_key)
+                    continue
+
+                internal_state = 1
+                pattern_type = direction
+                error_msg = ""
+                active_candidate_key = candidate_key
+                x_idx, x_price = x_pivot[0], x_pivot[2]
+                a_idx, a_price = a_pivot[0], a_pivot[2]
+                b_idx, b_price = b_pivot[0], b_pivot[2]
+                c_idx, c_price = c_pivot[0], c_pivot[2]
+                b_rsi = b_pivot[3]
+                tp1_hit = False
+                tp2_hit = False
+                d_price = cand_d
+                price_sl = cand_sl
+                price_tp1 = price_tp2 = price_tp3 = np.nan
+                break
 
         if internal_state == 1:
             if pattern_type == "BULLISH":
                 if cur_high > a_price:
                     internal_state = 3
                     error_msg = "C Crossed Point A High"
+                    if active_candidate_key is not None:
+                        retired_candidate_keys.add(active_candidate_key)
                 elif cur_low <= price_sl:
                     internal_state = 3
                     error_msg = "Price Violated Stop Loss"
+                    if active_candidate_key is not None:
+                        retired_candidate_keys.add(active_candidate_key)
                 elif cur_low <= d_price:
                     internal_state = 2
                     ad_h = abs(a_price - d_price)
@@ -290,9 +423,13 @@ def run_bat_engine(
                 if cur_low < a_price:
                     internal_state = 3
                     error_msg = "C Crossed Point A Low"
+                    if active_candidate_key is not None:
+                        retired_candidate_keys.add(active_candidate_key)
                 elif cur_high >= price_sl:
                     internal_state = 3
                     error_msg = "Price Violated Stop Loss"
+                    if active_candidate_key is not None:
+                        retired_candidate_keys.add(active_candidate_key)
                 elif cur_high >= d_price:
                     internal_state = 2
                     ad_h = abs(d_price - a_price)
@@ -308,6 +445,9 @@ def run_bat_engine(
                     tp2_hit = True
                 if cur_high >= price_tp3 or cur_low <= price_sl:
                     internal_state = 0
+                    if active_candidate_key is not None:
+                        retired_candidate_keys.add(active_candidate_key)
+                        active_candidate_key = None
             elif pattern_type == "BEARISH":
                 if cur_low <= price_tp1:
                     tp1_hit = True
@@ -315,6 +455,9 @@ def run_bat_engine(
                     tp2_hit = True
                 if cur_low <= price_tp3 or cur_high >= price_sl:
                     internal_state = 0
+                    if active_candidate_key is not None:
+                        retired_candidate_keys.add(active_candidate_key)
+                        active_candidate_key = None
 
     last_i = len(df) - 1
     cur_close = float(close[last_i])
@@ -546,22 +689,25 @@ def run_bat_engine(
 
 
 def enrich_multi_timeframe_context(results: List[BatScanResult]) -> List[BatScanResult]:
-    by_coin: Dict[str, Dict[str, BatScanResult]] = {}
+    by_coin: Dict[str, List[BatScanResult]] = {}
     for r in results:
-        by_coin.setdefault(r.coin, {})[r.timeframe] = r
+        by_coin.setdefault(r.coin, []).append(r)
 
     for r in results:
-        if r.status_label == "IDLE":
+        if r.state not in (1, 2):
             continue
-        tf_map = by_coin.get(r.coin, {})
         cur_rank = TF_ORDER.index(r.timeframe) if r.timeframe in TF_ORDER else 0
-        higher_tfs = [t for t in TF_ORDER[cur_rank + 1 :] if t in tf_map]
+        higher_results = [
+            item
+            for item in by_coin.get(r.coin, [])
+            if item.timeframe in TF_ORDER and TF_ORDER.index(item.timeframe) > cur_rank
+        ]
 
         notes: List[str] = []
         adj = r.total_score
 
-        for htf in higher_tfs:
-            hr = tf_map[htf]
+        for hr in higher_results:
+            htf = hr.timeframe
             if hr.status_label == "READY TO BE" and hr.pattern_type == r.pattern_type:
                 notes.append(f"{htf} {hr.pattern_type} READY TO BE (D: {hr.entry_d})")
                 if r.status_label == "CONFIRMED":
