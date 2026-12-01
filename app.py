@@ -291,11 +291,12 @@ def render_pattern_mapping_chart(
     return fig
 
 
+startup_errors: List[str] = []
 if "storage_ready" not in st.session_state:
     try:
         init_storage()
     except Exception as exc:
-        st.warning(f"Storage initialization failed; scanning will continue: {exc}")
+        startup_errors.append(f"Storage initialization failed; scanning will continue: {exc}")
     st.session_state.storage_ready = True
 if "scan_refresh_generation" not in st.session_state:
     st.session_state.scan_refresh_generation = 0
@@ -304,7 +305,7 @@ if "_global_scan_settings" not in st.session_state:
         st.session_state._global_scan_settings = load_scan_settings() or {}
     except Exception as exc:
         st.session_state._global_scan_settings = {}
-        st.warning(f"Saved watchlist settings could not be loaded; using defaults: {exc}")
+        startup_errors.append(f"Saved watchlist settings could not be loaded; using defaults: {exc}")
 if "watchlist" not in st.session_state:
     saved_watchlist = st.session_state._global_scan_settings.get("watchlist")
     st.session_state.watchlist = (
@@ -319,7 +320,7 @@ elif isinstance(st.session_state.watchlist, (list, tuple)):
         if not isinstance(symbol, str) or not symbol.strip()
     ]
     if invalid_symbols:
-        st.warning(f"Ignoring invalid watchlist entries: {', '.join(map(str, invalid_symbols))}")
+        startup_errors.append(f"Ignoring invalid watchlist entries: {', '.join(map(str, invalid_symbols))}")
     normalized_watchlist = list(
         dict.fromkeys(
             to_perp_symbol(symbol.strip())
@@ -330,10 +331,10 @@ elif isinstance(st.session_state.watchlist, (list, tuple)):
     if normalized_watchlist:
         st.session_state.watchlist = normalized_watchlist
     else:
-        st.warning("Watchlist has no valid symbols; restoring the default swap watchlist.")
+        startup_errors.append("Watchlist has no valid symbols; restoring the default swap watchlist.")
         st.session_state.watchlist = list(DEFAULT_PERP_SYMBOLS)
 else:
-    st.warning("Invalid watchlist session state; restoring the default swap watchlist.")
+    startup_errors.append("Invalid watchlist session state; restoring the default swap watchlist.")
     st.session_state.watchlist = list(DEFAULT_PERP_SYMBOLS)
 if "selected_timeframes" not in st.session_state:
     saved_timeframes = st.session_state._global_scan_settings.get("selected_timeframes")
@@ -349,32 +350,32 @@ if "selected_timeframes" in st.session_state:
             tf for tf in stored_timeframes if isinstance(tf, str) and tf in TIMEFRAME_OPTIONS
         ]
     else:
-        st.warning("Invalid timeframe session state; scanning all supported timeframes.")
+        startup_errors.append("Invalid timeframe session state; scanning all supported timeframes.")
         st.session_state.selected_timeframes = []
 if "active_trades" not in st.session_state:
     try:
         st.session_state.active_trades = load_active_trades()
     except Exception as exc:
         st.session_state.active_trades = []
-        st.warning(f"Active-trade storage read failed; continuing without saved trades: {exc}")
+        startup_errors.append(f"Active-trade storage read failed; continuing without saved trades: {exc}")
 if "logbook" not in st.session_state:
     try:
         st.session_state.logbook = load_logbook()
     except Exception as exc:
         st.session_state.logbook = []
-        st.warning(f"Logbook storage read failed; continuing with an empty logbook: {exc}")
+        startup_errors.append(f"Logbook storage read failed; continuing with an empty logbook: {exc}")
 if "ai_summaries" not in st.session_state:
     try:
         st.session_state.ai_summaries = load_saved_summaries()
     except Exception as exc:
         st.session_state.ai_summaries = {}
-        st.warning(f"Saved-summary storage read failed: {exc}")
+        startup_errors.append(f"Saved-summary storage read failed: {exc}")
 if "audit_logs" not in st.session_state:
     try:
         st.session_state.audit_logs = load_audit_logs()
     except Exception as exc:
         st.session_state.audit_logs = []
-        st.warning(f"Audit-log storage read failed: {exc}")
+        startup_errors.append(f"Audit-log storage read failed: {exc}")
 if "show_summary_toggle" not in st.session_state:
     st.session_state.show_summary_toggle = True
 
@@ -396,10 +397,10 @@ def _persist_scan_settings(watchlist: List[str], selected_timeframes: List[str])
     try:
         turso_saved = save_scan_settings(watchlist, selected_timeframes)
     except Exception as exc:
-        st.warning(f"Shared scan settings could not be saved; local fallback remains available: {exc}")
+        startup_errors.append(f"Shared scan settings could not be saved; local fallback remains available: {exc}")
         return
     if turso_configured() and not turso_saved:
-        st.warning("Turso settings write failed; this session will keep its settings and local fallback was saved.")
+        startup_errors.append("Turso settings write failed; this session will keep its settings and local fallback was saved.")
         return
     st.session_state._persisted_global_scan_settings = settings
 
@@ -416,7 +417,7 @@ with st.sidebar:
     add_col, del_col = st.columns(2)
     with add_col:
         new_coin_raw = st.text_input("Add Swap", placeholder="e.g. BTCUSDT.P or SOL")
-        if st.button("Add Coin", use_container_width=True) and new_coin_raw.strip():
+        if st.button("Add Coin", width="stretch") and new_coin_raw.strip():
             formatted = to_perp_symbol(new_coin_raw.strip())
             if formatted not in st.session_state.watchlist:
                 st.session_state.watchlist.append(formatted)
@@ -428,7 +429,7 @@ with st.sidebar:
 
     with del_col:
         del_target = st.selectbox("Delete Coin", options=["-"] + st.session_state.watchlist)
-        if st.button("Delete Coin", use_container_width=True) and del_target != "-":
+        if st.button("Delete Coin", width="stretch") and del_target != "-":
             st.session_state.watchlist = [c for c in st.session_state.watchlist if c != del_target]
             _persist_scan_settings(
                 st.session_state.watchlist,
@@ -507,7 +508,7 @@ with st.sidebar:
         sigma_len = st.number_input("Sigma Band Filter Length", min_value=1, max_value=100, value=20)
         sigma_mult = st.number_input("Sigma Overstretch Multiplier", min_value=0.5, max_value=10.0, value=2.5, step=0.1)
 
-    if st.button("Refresh Now", use_container_width=True):
+    if st.button("Refresh Now", width="stretch"):
         st.session_state.scan_refresh_generation += 1
         st.cache_data.clear()
         st.rerun()
@@ -517,7 +518,6 @@ raw_symbols = st.session_state.watchlist if st.session_state.watchlist else list
 symbols_list = list(dict.fromkeys(to_perp_symbol(symbol) for symbol in raw_symbols))
 if not selected_tfs:
     selected_tfs = ["1H", "2H", "4H", "1D"]
-    st.info("No timeframes selected; scanning all supported timeframes.")
 selected_tfs = list(dict.fromkeys(selected_tfs))
 _persist_scan_settings(symbols_list, selected_tfs)
 
@@ -542,6 +542,7 @@ coins_list = [clean_coin_name(s) for s in symbols_list]
 last_price_by_coin: Dict[str, Optional[float]] = {}
 source_used_by_coin: Dict[str, str] = {}
 gate_diff_pct_by_coin: Dict[str, Optional[float]] = {}
+scan_errors: List[str] = list(startup_errors)
 
 for sym in symbols_list:
     coin = clean_coin_name(sym)
@@ -549,7 +550,7 @@ for sym in symbols_list:
         b_price = fetch_perp_last_price(sym, refresh_generation=scan_refresh_generation)
     except MarketDataError as exc:
         b_price = None
-        st.warning(f"Binance USD-M live price unavailable for {coin}: {exc}")
+        scan_errors.append(f"{coin}: Binance USD-M live price unavailable: {exc}")
     g_price: Optional[float] = None
     if feed_mode != "Binance Swap (Matches TV)":
         try:
@@ -577,7 +578,6 @@ for sym in symbols_list:
 
 results: List[BatScanResult] = []
 df_lookup: Dict[tuple, pd.DataFrame] = {}
-scan_errors: List[str] = []
 scan_targets_count = len(symbols_list) * len(selected_tfs)
 fetched_count = 0
 source_counts: Dict[str, int] = {}
@@ -643,8 +643,6 @@ for tf in selected_tfs:
                 except MarketDataError as exc:
                     _record_provider_error(str(exc), coin, tf)
                     scan_errors.append(f"{coin} {tf}: {exc}")
-                    if feed_mode == "Gate.io Swap":
-                        st.warning(f"Gate.io candle fallback for {coin} ({tf}): {exc}")
             if b_df.empty and g_df.empty and b_df_error is not None:
                 raise b_df_error
             if feed_mode == "Gate.io Swap":
@@ -660,11 +658,6 @@ for tf in selected_tfs:
 
             if df.empty:
                 raise MarketDataError(f"No usable candles returned for {coin} {tf}")
-            if b_df_error is not None and feed_mode != "Gate.io Swap":
-                st.warning(
-                    f"Binance USD-M candles unavailable for {coin} ({tf}); using "
-                    f"{df.attrs.get('source', 'selected feed')}: {b_df_error}"
-                )
             if len(df) < minimum_history:
                 raise MarketDataError(
                     f"Insufficient candle history for {coin} {tf}: {len(df)} bars returned"
@@ -672,12 +665,9 @@ for tf in selected_tfs:
             source = str(df.attrs.get("source", "selected feed"))
             fetched_count += 1
             source_counts[source] = source_counts.get(source, 0) + 1
-            if len(df) < 500:
-                st.info(f"{coin} {tf}: {len(df)} candles available from {source}.")
             source_used_by_coin[coin] = str(df.attrs.get("source", source_used_by_coin.get(coin, "Swap")))
         except Exception as exc:
             scan_error = f"{coin} {tf}: {exc}"
-            st.warning(f"Swap fetch issue for {coin} ({tf}): {exc}")
             scan_errors.append(scan_error)
             df = pd.DataFrame()
         df_lookup[(coin, tf)] = df
@@ -686,7 +676,6 @@ for tf in selected_tfs:
         except Exception as exc:
             scan_error = f"{coin} {tf}: Bat engine failed ({type(exc).__name__}): {exc}"
             scan_errors.append(scan_error)
-            st.error(scan_error)
             scan_result = BatScanResult(
                 symbol=sym,
                 coin=coin,
@@ -713,7 +702,6 @@ try:
 except Exception as exc:
     scan_error = f"Multi-timeframe context enrichment failed ({type(exc).__name__}): {exc}"
     scan_errors.append(scan_error)
-    st.error(scan_error)
 
 ready_count = sum(result.state == 1 for result in results)
 confirmed_count = sum(result.state == 2 for result in results)
@@ -721,83 +709,10 @@ state_counts = {
     state: sum(result.state == state for result in results)
     for state in (0, 1, 2, 3)
 }
-timeframe_scan_counts = {
-    tf: {
-        "READY": sum(result.timeframe == tf and result.state == 1 for result in results),
-        "CONFIRMED": sum(result.timeframe == tf and result.state == 2 for result in results),
-    }
-    for tf in TIMEFRAME_OPTIONS
-}
-st.info(
-    f"Scan complete · {len(symbols_list)} symbols × {', '.join(selected_tfs)} · "
-    f"{fetched_count}/{scan_targets_count} candle sets fetched · "
-    f"{len(results)} engine results · READY TO BE: {ready_count} · "
-    f"CONFIRMED: {confirmed_count} · Issues: {len(scan_errors)} · "
-    f"Sources: {', '.join(f'{name} {count}' for name, count in sorted(source_counts.items())) or 'none'}"
-)
-with st.expander("Scan diagnostics", expanded=bool(scan_errors or (ready_count == 0 and confirmed_count == 0))):
-    st.write(f"Feed: {feed_mode}")
-    st.write(f"Watchlist ({len(symbols_list)}): {', '.join(symbols_list)}")
-    st.write(f"Selected timeframes: {', '.join(selected_tfs)}")
-    st.write(f"Refresh generation: {scan_refresh_generation} · Candle cache TTL: 25 seconds")
-    st.write(
-        "Engine states: "
-        + " · ".join(f"{state}: {count}" for state, count in state_counts.items())
-    )
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "Timeframe": tf,
-                    "Selected": tf in selected_tfs,
-                    "Ready": counts["READY"],
-                    "Confirmed": counts["CONFIRMED"],
-                }
-                for tf, counts in timeframe_scan_counts.items()
-            ]
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-    st.dataframe(
-        pd.DataFrame(
-            [
-                {
-                    "Symbol": result.symbol,
-                    "Coin": result.coin,
-                    "Timeframe": result.timeframe,
-                    "Candles": len(df_lookup.get((result.coin, result.timeframe), pd.DataFrame())),
-                    "Source": df_lookup.get((result.coin, result.timeframe), pd.DataFrame()).attrs.get("source", "-"),
-                    "Provider issues": "; ".join(
-                        df_lookup.get((result.coin, result.timeframe), pd.DataFrame()).attrs.get(
-                            "fallback_errors", []
-                        )
-                    ),
-                    "State": result.state,
-                    "Status": result.status_desc,
-                    "Error": result.error_msg,
-                }
-                for result in results
-            ]
-        ),
-        use_container_width=True,
-        hide_index=True,
-    )
-if scan_errors:
-    visible_errors = " | ".join(scan_errors[:3])
-    remaining = len(scan_errors) - min(len(scan_errors), 3)
-    st.warning(
-        f"Scan issues: {visible_errors}"
-        + (f" | and {remaining} more (see details below)" if remaining else "")
-    )
-    with st.expander(f"All scan errors ({len(scan_errors)})"):
-        for error in scan_errors:
-            st.write(error)
-
 try:
     st.session_state.logbook = record_generated_signals(st.session_state.logbook, results)
 except Exception as exc:
-    st.warning(f"Signal logbook write failed; scan results are still available: {exc}")
+    scan_errors.append(f"Signal logbook write failed; scan results are still available: {exc}")
 try:
     record_scan_heartbeat(
         {
@@ -823,7 +738,7 @@ try:
         }
     )
 except Exception as exc:
-    st.warning(f"Scan heartbeat write failed; scan results are still available: {exc}")
+    scan_errors.append(f"Scan heartbeat write failed; scan results are still available: {exc}")
 
 result_map: Dict[tuple, BatScanResult] = {}
 state_rank = {0: 0, 1: 1, 2: 2, 3: 0}
@@ -911,7 +826,7 @@ try:
         last_price_by_coin,
     )
 except Exception as exc:
-    st.warning(f"Logbook outcome sync failed; scan results are still available: {exc}")
+    scan_errors.append(f"Logbook outcome sync failed; scan results are still available: {exc}")
 
 committed_keys = {(t.get("coin"), t.get("timeframe")) for t in st.session_state.active_trades}
 
@@ -1220,7 +1135,7 @@ def _render_active_monitor_body() -> None:
                             st.caption(f"Liq: {liq_snap.get('liq_note', '-')}")
 
                         with c5:
-                            if st.button("Kill", key=f"kill_{tab_idx}_{idx}_{coin}_{tf}", use_container_width=True):
+                            if st.button("Kill", key=f"kill_{tab_idx}_{idx}_{coin}_{tf}", width="stretch"):
                                 st.session_state.active_trades = [
                                     t
                                     for t in st.session_state.active_trades
@@ -1280,27 +1195,8 @@ with pattern_tabs[0]:
         panel_results_by_key.setdefault(key, result)
     ready_items = [result for result in panel_results_by_key.values() if result.state == 1]
     conf_items = [result for result in panel_results_by_key.values() if result.state == 2]
-    provider_status = ", ".join(
-        f"{name} success={counts['success']} error={counts['error']}"
-        for name, counts in sorted(provider_summary.items())
-    ) or "none"
-    live_status_line = (
-        f"Live Scan Status | feed={feed_mode} | watchlist={len(symbols_list)} | "
-        f"timeframes={','.join(selected_tfs)} | fetched={fetched_count}/{scan_targets_count} | "
-        f"READY={len(ready_items)} | CONFIRMED={len(conf_items)} | "
-        f"providers=[{provider_status}] | issues={len(scan_errors)}"
-    )
-    if (not ready_items and not conf_items) or scan_errors or provider_errors:
-        with st.expander("Live Scan Status & Diagnostics", expanded=True):
-            st.code(live_status_line)
-            st.write(f"Watchlist: {', '.join(symbols_list)}")
-            st.write(f"Provider summary: {provider_status}")
-            details = list(dict.fromkeys([*scan_errors, *provider_errors]))
-            if details:
-                for detail in details[:100]:
-                    st.write(detail)
     if len(ready_items) != ready_count or len(conf_items) != confirmed_count:
-        st.error(
+        scan_errors.append(
             "Panel selection mismatch: "
             f"scan READY/CONFIRMED={ready_count}/{confirmed_count}, "
             f"panel READY/CONFIRMED={len(ready_items)}/{len(conf_items)}. "
@@ -1472,7 +1368,7 @@ st.markdown("**2. Harmonic Legs, Reversal Zone, ATR SL & Support/Resistance Char
 if selected_scan:
     st.plotly_chart(
         render_pattern_mapping_chart(selected_df, selected_scan, liq_info, is_committed=is_selected_committed),
-        use_container_width=True,
+        width="stretch",
     )
 
 detail_tabs = st.tabs(["AI Partner Read", "Data in Bullet Points"])
@@ -1578,7 +1474,7 @@ for sym in symbols_list:
             rec[tf] = f"Confirmed ({match.sig_code} {match.pattern_type[:4]} · {match.total_score})"
     status_records.append(rec)
 
-st.dataframe(pd.DataFrame(status_records), use_container_width=True, hide_index=True)
+st.dataframe(pd.DataFrame(status_records), width="stretch", hide_index=True)
 
 st.divider()
 st.subheader("Core Signal Audit Logbook (Backtest Archive)")
@@ -1613,3 +1509,64 @@ for tab, horizon in zip(log_tabs, HORIZONS):
                 )
         else:
             st.info("No logged signals for this window yet.")
+
+with st.expander("System & Feed Diagnostics", expanded=False):
+    provider_status = ", ".join(
+        f"{name} success={counts['success']} error={counts['error']}"
+        for name, counts in sorted(provider_summary.items())
+    ) or "none"
+    st.code(
+        f"Live Scan Status | feed={feed_mode} | watchlist={len(symbols_list)} | "
+        f"timeframes={','.join(selected_tfs)} | fetched={fetched_count}/{scan_targets_count} | "
+        f"READY={len(ready_items)} | CONFIRMED={len(conf_items)} | "
+        f"providers=[{provider_status}] | issues={len(scan_errors)}"
+    )
+    st.write(f"Watchlist: {', '.join(symbols_list)}")
+    st.write(f"Refresh generation: {scan_refresh_generation} · Candle cache TTL: 25 seconds")
+    st.write(
+        "Engine states: "
+        + " · ".join(f"{state}: {count}" for state, count in state_counts.items())
+    )
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Timeframe": tf,
+                    "Selected": tf in selected_tfs,
+                    "Ready": sum(result.timeframe == tf and result.state == 1 for result in results),
+                    "Confirmed": sum(result.timeframe == tf and result.state == 2 for result in results),
+                }
+                for tf in TIMEFRAME_OPTIONS
+            ]
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Symbol": result.symbol,
+                    "Coin": result.coin,
+                    "Timeframe": result.timeframe,
+                    "Candles": len(df_lookup.get((result.coin, result.timeframe), pd.DataFrame())),
+                    "Source": df_lookup.get((result.coin, result.timeframe), pd.DataFrame()).attrs.get("source", "-"),
+                    "Provider issues": "; ".join(
+                        df_lookup.get((result.coin, result.timeframe), pd.DataFrame()).attrs.get(
+                            "fallback_errors", []
+                        )
+                    ),
+                    "State": result.state,
+                    "Status": result.status_desc,
+                    "Error": result.error_msg,
+                }
+                for result in results
+            ]
+        ),
+        width="stretch",
+        hide_index=True,
+    )
+    diagnostic_messages = list(dict.fromkeys([*scan_errors, *provider_errors]))
+    st.write(f"Scan issues: {len(diagnostic_messages)}")
+    for diagnostic in diagnostic_messages:
+        st.write(diagnostic)
