@@ -55,6 +55,31 @@ class BatScanResult:
     leg_statuses: Dict[str, str] = field(default_factory=dict)
 
 
+def _data_error_result(
+    symbol: str,
+    coin: str,
+    timeframe: str,
+    message: str,
+    last_close: Optional[float] = None,
+) -> BatScanResult:
+    return BatScanResult(
+        symbol=symbol,
+        coin=coin,
+        timeframe=timeframe,
+        state=0,
+        status_label="IDLE",
+        status_desc=f"DATA ERROR: {message}",
+        error_msg=message,
+        sig_code="-",
+        pattern_type="",
+        overstretched=False,
+        conf_score=0,
+        conf_pct=0.0,
+        total_score=0,
+        last_close=last_close,
+    )
+
+
 def _pine_pivothigh(high: np.ndarray, left: int, right: int) -> List[int]:
     idxs: List[int] = []
     n = len(high)
@@ -122,22 +147,110 @@ def run_bat_engine(
     timeframe: str,
     params: Dict,
 ) -> BatScanResult:
-    if df is None or len(df) < max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5):
+    if not isinstance(df, pd.DataFrame):
+        return _data_error_result(symbol, coin, timeframe, "Expected a pandas DataFrame of OHLCV candles")
+
+    required_columns = ("high", "low", "close")
+    missing_columns = [column for column in required_columns if column not in df.columns]
+    if missing_columns:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Missing required candle columns: {', '.join(missing_columns)}",
+        )
+    if df.empty:
+        return _data_error_result(symbol, coin, timeframe, "No candle rows were returned")
+
+    numeric_columns = [*required_columns, *(["volume"] if "volume" in df.columns else [])]
+    normalized = df.copy()
+    try:
+        for column in numeric_columns:
+            normalized[column] = pd.to_numeric(normalized[column], errors="raise")
+        numeric_values = np.column_stack(
+            [normalized[column].to_numpy(dtype=float, na_value=np.nan) for column in numeric_columns]
+        )
+    except (TypeError, ValueError, OverflowError) as exc:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Non-numeric candle values in {column}: {exc}",
+        )
+    if not np.isfinite(numeric_values).all():
+        return _data_error_result(symbol, coin, timeframe, "Candle values contain NaN or infinity")
+    df = normalized
+
+    required_params = (
+        "pivot_left",
+        "pivot_right",
+        "rsi_len",
+        "stoch_len",
+        "smooth_k",
+        "smooth_d",
+        "trend_len",
+        "atr_len",
+        "atr_mult",
+        "sigma_len",
+        "sigma_mult",
+    )
+    if not isinstance(params, dict):
+        return _data_error_result(symbol, coin, timeframe, "Bat engine parameters must be a mapping")
+    missing_params = [key for key in required_params if key not in params]
+    if missing_params:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Missing required Bat engine parameters: {', '.join(missing_params)}",
+        )
+    integer_params = (
+        "pivot_left",
+        "pivot_right",
+        "rsi_len",
+        "stoch_len",
+        "smooth_k",
+        "smooth_d",
+        "trend_len",
+        "atr_len",
+        "sigma_len",
+    )
+    invalid_params = [
+        key
+        for key in integer_params
+        if isinstance(params[key], bool) or not isinstance(params[key], (int, np.integer))
+    ]
+    invalid_params.extend(
+        key
+        for key in ("atr_mult", "sigma_mult")
+        if isinstance(params[key], bool)
+        or not isinstance(params[key], (int, float, np.number))
+        or not np.isfinite(params[key])
+    )
+    if invalid_params:
+        return _data_error_result(
+            symbol,
+            coin,
+            timeframe,
+            f"Invalid Bat engine parameter types or values: {', '.join(invalid_params)}",
+        )
+    minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
+    if len(df) < minimum_history:
         return BatScanResult(
             symbol=symbol,
             coin=coin,
             timeframe=timeframe,
             state=0,
             status_label="IDLE",
-            status_desc="Hunting Waves",
-            error_msg="",
+            status_desc=f"INSUFFICIENT HISTORY: {len(df)} bars; need {minimum_history}",
+            error_msg=f"Insufficient candle history: {len(df)} bars; need {minimum_history}",
             sig_code="-",
             pattern_type="",
             overstretched=False,
             conf_score=0,
             conf_pct=0.0,
             total_score=0,
-            last_close=float(df["close"].iloc[-1]) if df is not None and len(df) > 0 else None,
+            last_close=float(df["close"].iloc[-1]),
         )
 
     high = df["high"].to_numpy(dtype=float)

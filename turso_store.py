@@ -91,6 +91,46 @@ def _exec_turso(statements: List[Dict[str, Any]]) -> bool:
         return False
 
 
+def _query_turso(sql: str, args: Optional[List[Dict[str, Any]]] = None) -> Optional[List[Dict[str, Any]]]:
+    if not turso_configured():
+        return None
+    url = f"{_turso_http_url()}/v2/pipeline"
+    token = _get_secret("TURSO_AUTH_TOKEN", "")
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Content-Type": "application/json",
+    }
+    requests_body = [
+        {"type": "execute", "stmt": {"sql": sql, "args": args or []}},
+        {"type": "close"},
+    ]
+    try:
+        resp = requests.post(url, headers=headers, json={"requests": requests_body}, timeout=10)
+        resp.raise_for_status()
+        response_data = resp.json()
+        for item in response_data.get("results", []):
+            if item.get("type") == "error" or item.get("error"):
+                logging.warning("Turso query failed: %s", item.get("error", item))
+                return None
+            query_result = ((item.get("response") or {}).get("result")) or {}
+            columns = [column.get("name", "") for column in query_result.get("cols", [])]
+            rows = query_result.get("rows", [])
+            decoded_rows = []
+            for row in rows:
+                decoded = [
+                    cell.get("value") if isinstance(cell, dict) else cell
+                    for cell in row
+                ]
+                decoded_rows.append(
+                    {columns[index]: value for index, value in enumerate(decoded) if index < len(columns)}
+                )
+            return decoded_rows
+        return []
+    except Exception as exc:
+        logging.warning("Turso query failed; local storage remains available: %s", exc)
+        return None
+
+
 def init_storage() -> None:
     _ensure_local_dir()
     _exec_turso(
@@ -98,9 +138,50 @@ def init_storage() -> None:
             {"sql": "CREATE TABLE IF NOT EXISTS active_trades (id TEXT PRIMARY KEY, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS signal_logbook (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS scan_heartbeats (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
+            {"sql": "CREATE TABLE IF NOT EXISTS app_settings (id TEXT PRIMARY KEY, payload TEXT NOT NULL)"},
             {"sql": "CREATE TABLE IF NOT EXISTS ai_summaries (cache_key TEXT PRIMARY KEY, coin TEXT, timeframe TEXT, summary TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
             {"sql": "CREATE TABLE IF NOT EXISTS discord_events (event_key TEXT PRIMARY KEY, ts_epoch REAL, payload TEXT)"},
+        ]
+    )
+
+
+def load_scan_settings() -> Optional[Dict[str, Any]]:
+    if turso_configured():
+        rows = _query_turso(
+            "SELECT payload FROM app_settings WHERE id = ?",
+            [{"type": "text", "value": "global_scan_settings"}],
+        )
+        if rows:
+            try:
+                settings = json.loads(rows[0].get("payload") or "")
+                if isinstance(settings, dict):
+                    _write_json("scan_settings", settings)
+                    return settings
+            except (TypeError, ValueError) as exc:
+                logging.warning("Turso scan settings were invalid; trying local settings: %s", exc)
+
+    local_settings = _read_json("scan_settings", None)
+    return local_settings if isinstance(local_settings, dict) else None
+
+
+def save_scan_settings(watchlist: List[str], selected_timeframes: List[str]) -> bool:
+    settings = {
+        "watchlist": list(watchlist),
+        "selected_timeframes": list(selected_timeframes),
+    }
+    _write_json("scan_settings", settings)
+    if not turso_configured():
+        return False
+    return _exec_turso(
+        [
+            {
+                "sql": "INSERT OR REPLACE INTO app_settings (id, payload) VALUES (?, ?)",
+                "args": [
+                    {"type": "text", "value": "global_scan_settings"},
+                    {"type": "text", "value": json.dumps(settings)},
+                ],
+            }
         ]
     )
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -19,6 +20,7 @@ from market_data import (
     TV_INTERVAL_MAP,
     clean_coin_name,
     compute_price_correlation,
+    fetch_gate_klines,
     fetch_liquidation_snapshot,
     fetch_perp_klines,
     fetch_perp_last_price,
@@ -35,11 +37,13 @@ from turso_store import (
     load_active_trades,
     load_audit_logs,
     load_logbook,
+    load_scan_settings,
     load_saved_summaries,
     record_generated_signals,
     record_scan_heartbeat,
     run_on_demand_trader_agent,
     save_active_trades,
+    save_scan_settings,
     save_summary,
     send_discord_webhook_alert,
     sync_logbook_outcomes,
@@ -48,25 +52,9 @@ from turso_store import (
 
 st.set_page_config(page_title="Harmonics Engine — Bat Pattern", layout="wide")
 
-GATE_INTERVAL_MAP: Dict[str, str] = {
-    "1m": "1m",
-    "5m": "5m",
-    "15m": "15m",
-    "1H": "1h",
-    "2H": "2h",
-    "4H": "4h",
-    "1D": "1d",
-}
-
-
-def to_gate_contract(coin_or_sym: str) -> str:
-    coin = clean_coin_name(coin_or_sym).upper()
-    return f"{coin}_USDT"
-
-
 @st.cache_data(ttl=20)
 def fetch_gate_last_price(coin_or_sym: str, refresh_generation: int = 0) -> Optional[float]:
-    contract = to_gate_contract(coin_or_sym)
+    contract = f"{clean_coin_name(coin_or_sym).upper()}_USDT"
     try:
         resp = requests.get(
             "https://api.gateio.ws/api/v4/futures/usdt/tickers",
@@ -84,54 +72,6 @@ def fetch_gate_last_price(coin_or_sym: str, refresh_generation: int = 0) -> Opti
         raise MarketDataError(f"Gate.io returned no valid live price for {contract}")
     except Exception as exc:
         raise MarketDataError(f"Gate.io live price request failed for {contract}: {exc}") from exc
-
-
-@st.cache_data(ttl=30)
-def fetch_gate_klines(
-    coin_or_sym: str,
-    tf_label: str,
-    limit: int = 250,
-    refresh_generation: int = 0,
-) -> pd.DataFrame:
-    contract = to_gate_contract(coin_or_sym)
-    interval = GATE_INTERVAL_MAP.get(tf_label, "1h")
-    try:
-        resp = requests.get(
-            "https://api.gateio.ws/api/v4/futures/usdt/candlesticks",
-            params={"contract": contract, "interval": interval, "limit": min(limit, 500)},
-            timeout=8,
-        )
-        resp.raise_for_status()
-        rows = resp.json()
-        if not isinstance(rows, list) or not rows:
-            raise MarketDataError(f"Gate.io returned no candles for {contract} {tf_label}")
-        sorted_rows = sorted(
-            [r for r in rows if isinstance(r, dict)],
-            key=lambda x: float(x.get("t", 0.0)),
-        )
-        recs = [
-            {
-                "timestamp": pd.to_datetime(int(r.get("t", 0)), unit="s", utc=True),
-                "open": float(r.get("o", 0.0)),
-                "high": float(r.get("h", 0.0)),
-                "low": float(r.get("l", 0.0)),
-                "close": float(r.get("c", 0.0)),
-                "volume": float(r.get("v", r.get("sum", 0.0)) or 0.0),
-            }
-            for r in sorted_rows
-        ]
-        frame = pd.DataFrame(recs).sort_values("timestamp").tail(limit).reset_index(drop=True)
-        numeric_columns = ["open", "high", "low", "close", "volume"]
-        for column in numeric_columns:
-            frame[column] = pd.to_numeric(frame[column], errors="coerce")
-        if frame[["timestamp", *numeric_columns]].isna().any().any() or not np.isfinite(
-            frame[numeric_columns].to_numpy(dtype=float)
-        ).all():
-            raise MarketDataError(f"Gate.io returned malformed candles for {contract} {tf_label}")
-        frame.attrs["source"] = "Gate.io"
-        return frame
-    except Exception as exc:
-        raise MarketDataError(f"Gate.io candle request failed for {contract} {tf_label}: {exc}") from exc
 
 
 def fmt_price(val: Optional[float]) -> str:
@@ -359,8 +299,58 @@ if "storage_ready" not in st.session_state:
     st.session_state.storage_ready = True
 if "scan_refresh_generation" not in st.session_state:
     st.session_state.scan_refresh_generation = 0
+if "_global_scan_settings" not in st.session_state:
+    try:
+        st.session_state._global_scan_settings = load_scan_settings() or {}
+    except Exception as exc:
+        st.session_state._global_scan_settings = {}
+        st.warning(f"Saved watchlist settings could not be loaded; using defaults: {exc}")
 if "watchlist" not in st.session_state:
+    saved_watchlist = st.session_state._global_scan_settings.get("watchlist")
+    st.session_state.watchlist = (
+        list(saved_watchlist)
+        if isinstance(saved_watchlist, (list, tuple)) and saved_watchlist
+        else list(DEFAULT_PERP_SYMBOLS)
+    )
+elif isinstance(st.session_state.watchlist, (list, tuple)):
+    invalid_symbols = [
+        symbol
+        for symbol in st.session_state.watchlist
+        if not isinstance(symbol, str) or not symbol.strip()
+    ]
+    if invalid_symbols:
+        st.warning(f"Ignoring invalid watchlist entries: {', '.join(map(str, invalid_symbols))}")
+    normalized_watchlist = list(
+        dict.fromkeys(
+            to_perp_symbol(symbol.strip())
+            for symbol in st.session_state.watchlist
+            if isinstance(symbol, str) and symbol.strip()
+        )
+    )
+    if normalized_watchlist:
+        st.session_state.watchlist = normalized_watchlist
+    else:
+        st.warning("Watchlist has no valid symbols; restoring the default swap watchlist.")
+        st.session_state.watchlist = list(DEFAULT_PERP_SYMBOLS)
+else:
+    st.warning("Invalid watchlist session state; restoring the default swap watchlist.")
     st.session_state.watchlist = list(DEFAULT_PERP_SYMBOLS)
+if "selected_timeframes" not in st.session_state:
+    saved_timeframes = st.session_state._global_scan_settings.get("selected_timeframes")
+    st.session_state.selected_timeframes = (
+        list(saved_timeframes)
+        if isinstance(saved_timeframes, (list, tuple))
+        else ["1H", "2H", "4H", "1D"]
+    )
+if "selected_timeframes" in st.session_state:
+    stored_timeframes = st.session_state.selected_timeframes
+    if isinstance(stored_timeframes, (list, tuple)):
+        st.session_state.selected_timeframes = [
+            tf for tf in stored_timeframes if isinstance(tf, str) and tf in TIMEFRAME_OPTIONS
+        ]
+    else:
+        st.warning("Invalid timeframe session state; scanning all supported timeframes.")
+        st.session_state.selected_timeframes = []
 if "active_trades" not in st.session_state:
     try:
         st.session_state.active_trades = load_active_trades()
@@ -396,9 +386,32 @@ def _persist_active_trades_safely() -> None:
         st.warning(f"Active-trade storage write failed; in-session trades are retained: {exc}")
 
 
+def _persist_scan_settings(watchlist: List[str], selected_timeframes: List[str]) -> None:
+    settings = {
+        "watchlist": list(watchlist),
+        "selected_timeframes": list(selected_timeframes),
+    }
+    if settings == st.session_state.get("_persisted_global_scan_settings"):
+        return
+    try:
+        turso_saved = save_scan_settings(watchlist, selected_timeframes)
+    except Exception as exc:
+        st.warning(f"Shared scan settings could not be saved; local fallback remains available: {exc}")
+        return
+    if turso_configured() and not turso_saved:
+        st.warning("Turso settings write failed; this session will keep its settings and local fallback was saved.")
+        return
+    st.session_state._persisted_global_scan_settings = settings
+
+
 with st.sidebar:
     st.header("Swap Futures Watchlist & Timeframes")
     st.caption(f"Turso Cloud: {'Connected' if turso_configured() else 'Local Fallback (Add Secrets for Turso)'}")
+    st.caption(
+        "Watchlist and timeframes are shared across app visitors and persist in Turso."
+        if turso_configured()
+        else "Watchlist and timeframes use local fallback storage; they are not shared across instances."
+    )
 
     add_col, del_col = st.columns(2)
     with add_col:
@@ -407,12 +420,20 @@ with st.sidebar:
             formatted = to_perp_symbol(new_coin_raw.strip())
             if formatted not in st.session_state.watchlist:
                 st.session_state.watchlist.append(formatted)
+                _persist_scan_settings(
+                    st.session_state.watchlist,
+                    list(st.session_state.get("selected_timeframes", ["1H", "2H", "4H", "1D"])),
+                )
                 st.rerun()
 
     with del_col:
         del_target = st.selectbox("Delete Coin", options=["-"] + st.session_state.watchlist)
         if st.button("Delete Coin", use_container_width=True) and del_target != "-":
             st.session_state.watchlist = [c for c in st.session_state.watchlist if c != del_target]
+            _persist_scan_settings(
+                st.session_state.watchlist,
+                list(st.session_state.get("selected_timeframes", ["1H", "2H", "4H", "1D"])),
+            )
             st.rerun()
 
     st.caption(f"Active Watchlist Count: {len(st.session_state.watchlist)} swap contracts")
@@ -420,7 +441,21 @@ with st.sidebar:
         "Timeframes (1H, 2H, 4H, 1D)",
         options=list(TIMEFRAME_OPTIONS.keys()),
         default=["1H", "2H", "4H", "1D"],
+        key="selected_timeframes",
     )
+    if not isinstance(selected_tfs, (list, tuple)):
+        st.warning("Invalid timeframe session state; scanning all supported timeframes.")
+        selected_tfs = []
+    else:
+        invalid_tfs = [
+            tf for tf in selected_tfs
+            if not isinstance(tf, str) or tf not in TIMEFRAME_OPTIONS
+        ]
+        if invalid_tfs:
+            st.warning(f"Ignoring unsupported timeframe values: {', '.join(map(str, invalid_tfs))}")
+        selected_tfs = [
+            tf for tf in selected_tfs if isinstance(tf, str) and tf in TIMEFRAME_OPTIONS
+        ]
 
     st.divider()
     st.subheader("Exchange Feed (Binance USD-M vs Gate.io)")
@@ -482,7 +517,9 @@ raw_symbols = st.session_state.watchlist if st.session_state.watchlist else list
 symbols_list = list(dict.fromkeys(to_perp_symbol(symbol) for symbol in raw_symbols))
 if not selected_tfs:
     selected_tfs = ["1H", "2H", "4H", "1D"]
+    st.info("No timeframes selected; scanning all supported timeframes.")
 selected_tfs = list(dict.fromkeys(selected_tfs))
+_persist_scan_settings(symbols_list, selected_tfs)
 
 params = {
     "pivot_left": int(pivot_left),
@@ -541,10 +578,34 @@ for sym in symbols_list:
 results: List[BatScanResult] = []
 df_lookup: Dict[tuple, pd.DataFrame] = {}
 scan_errors: List[str] = []
+scan_targets_count = len(symbols_list) * len(selected_tfs)
+fetched_count = 0
+source_counts: Dict[str, int] = {}
+provider_summary: Dict[str, Dict[str, int]] = {}
+provider_errors: List[str] = []
+
+
+def _record_provider_success(provider: str) -> None:
+    counts = provider_summary.setdefault(provider, {"success": 0, "error": 0})
+    counts["success"] += 1
+
+
+def _record_provider_error(error_text: str, coin: str, timeframe: str) -> None:
+    matches = list(re.finditer(r"(Binance USD-M|Bybit|OKX|KuCoin|Gate\.io): ([^;)\n]+)", error_text))
+    for match in matches:
+        provider, reason = match.groups()
+        counts = provider_summary.setdefault(provider, {"success": 0, "error": 0})
+        counts["error"] += 1
+        provider_errors.append(f"{coin} {timeframe} {provider}: {reason.strip()}")
+    if not matches and "Gate.io" in error_text:
+        counts = provider_summary.setdefault("Gate.io", {"success": 0, "error": 0})
+        counts["error"] += 1
+        provider_errors.append(f"{coin} {timeframe} Gate.io: {error_text}")
 
 for tf in selected_tfs:
     for sym in symbols_list:
         coin = clean_coin_name(sym)
+        minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
         scan_error: Optional[str] = None
         try:
             b_df_error: Optional[Exception] = None
@@ -554,10 +615,19 @@ for tf in selected_tfs:
                     tf,
                     limit=500,
                     refresh_generation=scan_refresh_generation,
+                    minimum_bars=minimum_history,
                 )
             except Exception as exc:
                 b_df = pd.DataFrame()
                 b_df_error = exc
+                _record_provider_error(str(exc), coin, tf)
+                scan_errors.append(f"{coin} {tf}: provider fetch failed: {exc}")
+            else:
+                if not b_df.empty:
+                    _record_provider_success(str(b_df.attrs.get("source", "Unknown provider")))
+                    for provider_issue in b_df.attrs.get("fallback_errors", []):
+                        _record_provider_error(str(provider_issue), coin, tf)
+                        scan_errors.append(f"{coin} {tf}: provider fallback: {provider_issue}")
             g_df = pd.DataFrame()
             if feed_mode != "Binance Swap (Matches TV)":
                 try:
@@ -566,8 +636,13 @@ for tf in selected_tfs:
                         tf,
                         limit=500,
                         refresh_generation=scan_refresh_generation,
+                        minimum_bars=minimum_history,
                     )
+                    if not g_df.empty:
+                        _record_provider_success("Gate.io")
                 except MarketDataError as exc:
+                    _record_provider_error(str(exc), coin, tf)
+                    scan_errors.append(f"{coin} {tf}: {exc}")
                     if feed_mode == "Gate.io Swap":
                         st.warning(f"Gate.io candle fallback for {coin} ({tf}): {exc}")
             if b_df.empty and g_df.empty and b_df_error is not None:
@@ -590,19 +665,15 @@ for tf in selected_tfs:
                     f"Binance USD-M candles unavailable for {coin} ({tf}); using "
                     f"{df.attrs.get('source', 'selected feed')}: {b_df_error}"
                 )
-            minimum_history = max(params["trend_len"], params["pivot_left"] + params["pivot_right"] + 5)
             if len(df) < minimum_history:
                 raise MarketDataError(
                     f"Insufficient candle history for {coin} {tf}: {len(df)} bars returned"
                 )
-            fallback_errors = df.attrs.get("fallback_errors", [])
-            if fallback_errors:
-                st.warning(
-                    f"Binance USD-M unavailable for {coin} ({tf}); using {df.attrs.get('source', 'fallback')}: "
-                    + "; ".join(fallback_errors)
-                )
+            source = str(df.attrs.get("source", "selected feed"))
+            fetched_count += 1
+            source_counts[source] = source_counts.get(source, 0) + 1
             if len(df) < 500:
-                st.info(f"{coin} {tf}: {len(df)} candles available from {df.attrs.get('source', 'selected feed')}.")
+                st.info(f"{coin} {tf}: {len(df)} candles available from {source}.")
             source_used_by_coin[coin] = str(df.attrs.get("source", source_used_by_coin.get(coin, "Swap")))
         except Exception as exc:
             scan_error = f"{coin} {tf}: {exc}"
@@ -610,20 +681,108 @@ for tf in selected_tfs:
             scan_errors.append(scan_error)
             df = pd.DataFrame()
         df_lookup[(coin, tf)] = df
-        scan_result = run_bat_engine(df, sym, coin, tf, params)
+        try:
+            scan_result = run_bat_engine(df, sym, coin, tf, params)
+        except Exception as exc:
+            scan_error = f"{coin} {tf}: Bat engine failed ({type(exc).__name__}): {exc}"
+            scan_errors.append(scan_error)
+            st.error(scan_error)
+            scan_result = BatScanResult(
+                symbol=sym,
+                coin=coin,
+                timeframe=tf,
+                state=0,
+                status_label="IDLE",
+                status_desc=f"ENGINE ERROR: {type(exc).__name__}: {exc}",
+                error_msg=scan_error,
+                sig_code="-",
+                pattern_type="",
+                overstretched=False,
+                conf_score=0,
+                conf_pct=0.0,
+                total_score=0,
+            )
         if df.empty:
             scan_error = scan_error or f"{coin} {tf}: no usable candle data returned"
             scan_result.status_desc = f"DATA ERROR: {scan_error.partition(': ')[2]}"
             scan_result.error_msg = scan_error
         results.append(scan_result)
 
-results = enrich_multi_timeframe_context(results)
+try:
+    results = enrich_multi_timeframe_context(results)
+except Exception as exc:
+    scan_error = f"Multi-timeframe context enrichment failed ({type(exc).__name__}): {exc}"
+    scan_errors.append(scan_error)
+    st.error(scan_error)
+
 ready_count = sum(result.state == 1 for result in results)
 confirmed_count = sum(result.state == 2 for result in results)
+state_counts = {
+    state: sum(result.state == state for result in results)
+    for state in (0, 1, 2, 3)
+}
+timeframe_scan_counts = {
+    tf: {
+        "READY": sum(result.timeframe == tf and result.state == 1 for result in results),
+        "CONFIRMED": sum(result.timeframe == tf and result.state == 2 for result in results),
+    }
+    for tf in TIMEFRAME_OPTIONS
+}
 st.info(
-    f"Scan complete · {len(results)} results · READY TO BE: {ready_count} · "
-    f"CONFIRMED: {confirmed_count} · Errors: {len(scan_errors)}"
+    f"Scan complete · {len(symbols_list)} symbols × {', '.join(selected_tfs)} · "
+    f"{fetched_count}/{scan_targets_count} candle sets fetched · "
+    f"{len(results)} engine results · READY TO BE: {ready_count} · "
+    f"CONFIRMED: {confirmed_count} · Issues: {len(scan_errors)} · "
+    f"Sources: {', '.join(f'{name} {count}' for name, count in sorted(source_counts.items())) or 'none'}"
 )
+with st.expander("Scan diagnostics", expanded=bool(scan_errors or (ready_count == 0 and confirmed_count == 0))):
+    st.write(f"Feed: {feed_mode}")
+    st.write(f"Watchlist ({len(symbols_list)}): {', '.join(symbols_list)}")
+    st.write(f"Selected timeframes: {', '.join(selected_tfs)}")
+    st.write(f"Refresh generation: {scan_refresh_generation} · Candle cache TTL: 25 seconds")
+    st.write(
+        "Engine states: "
+        + " · ".join(f"{state}: {count}" for state, count in state_counts.items())
+    )
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Timeframe": tf,
+                    "Selected": tf in selected_tfs,
+                    "Ready": counts["READY"],
+                    "Confirmed": counts["CONFIRMED"],
+                }
+                for tf, counts in timeframe_scan_counts.items()
+            ]
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
+    st.dataframe(
+        pd.DataFrame(
+            [
+                {
+                    "Symbol": result.symbol,
+                    "Coin": result.coin,
+                    "Timeframe": result.timeframe,
+                    "Candles": len(df_lookup.get((result.coin, result.timeframe), pd.DataFrame())),
+                    "Source": df_lookup.get((result.coin, result.timeframe), pd.DataFrame()).attrs.get("source", "-"),
+                    "Provider issues": "; ".join(
+                        df_lookup.get((result.coin, result.timeframe), pd.DataFrame()).attrs.get(
+                            "fallback_errors", []
+                        )
+                    ),
+                    "State": result.state,
+                    "Status": result.status_desc,
+                    "Error": result.error_msg,
+                }
+                for result in results
+            ]
+        ),
+        use_container_width=True,
+        hide_index=True,
+    )
 if scan_errors:
     visible_errors = " | ".join(scan_errors[:3])
     remaining = len(scan_errors) - min(len(scan_errors), 3)
@@ -643,14 +802,24 @@ try:
     record_scan_heartbeat(
         {
             "symbols_count": len(symbols_list),
+            "watchlist_count": len(symbols_list),
             "timeframes": list(selected_tfs),
+            "selected_tfs": list(selected_tfs),
+            "feed_mode": feed_mode,
+            "scan_targets_count": scan_targets_count,
+            "fetched_count": fetched_count,
+            "source_counts": source_counts,
+            "provider_summary": provider_summary,
+            "provider_errors": provider_errors[:100],
             "result_count": len(results),
-            "ready_to_be_count": sum(1 for result in results if result.state == 1),
-            "confirmed_count": sum(1 for result in results if result.state == 2),
+            "ready_count": ready_count,
+            "confirmed_count": confirmed_count,
+            "ready_to_be_count": ready_count,
+            "confirmed_state_count": confirmed_count,
             "active_trade_count": len(st.session_state.active_trades),
             "error_count": len(scan_errors),
             "errors": scan_errors[:50],
-            "primary_feed": "Binance USD-M",
+            "primary_feed": feed_mode,
         }
     )
 except Exception as exc:
@@ -1102,16 +1271,41 @@ pattern_tabs = st.tabs(["Bat Pattern", "More Patterns (Soon)"])
 with pattern_tabs[0]:
     col_ready, col_conf = st.columns(2)
 
-    panel_results_by_key: Dict[Tuple[str, str], BatScanResult] = {}
+    panel_results_by_key: Dict[Tuple[str, str, int], BatScanResult] = {}
     for result in results:
         if result.timeframe not in selected_tfs or result.state not in (1, 2):
             continue
-        key = (result.coin, result.timeframe)
-        existing = panel_results_by_key.get(key)
-        if existing is None or result.state > existing.state:
-            panel_results_by_key[key] = result
+        coin = clean_coin_name(result.symbol) or clean_coin_name(result.coin)
+        key = (coin, result.timeframe, result.state)
+        panel_results_by_key.setdefault(key, result)
     ready_items = [result for result in panel_results_by_key.values() if result.state == 1]
     conf_items = [result for result in panel_results_by_key.values() if result.state == 2]
+    provider_status = ", ".join(
+        f"{name} success={counts['success']} error={counts['error']}"
+        for name, counts in sorted(provider_summary.items())
+    ) or "none"
+    live_status_line = (
+        f"Live Scan Status | feed={feed_mode} | watchlist={len(symbols_list)} | "
+        f"timeframes={','.join(selected_tfs)} | fetched={fetched_count}/{scan_targets_count} | "
+        f"READY={len(ready_items)} | CONFIRMED={len(conf_items)} | "
+        f"providers=[{provider_status}] | issues={len(scan_errors)}"
+    )
+    if (not ready_items and not conf_items) or scan_errors or provider_errors:
+        with st.expander("Live Scan Status & Diagnostics", expanded=True):
+            st.code(live_status_line)
+            st.write(f"Watchlist: {', '.join(symbols_list)}")
+            st.write(f"Provider summary: {provider_status}")
+            details = list(dict.fromkeys([*scan_errors, *provider_errors]))
+            if details:
+                for detail in details[:100]:
+                    st.write(detail)
+    if len(ready_items) != ready_count or len(conf_items) != confirmed_count:
+        st.error(
+            "Panel selection mismatch: "
+            f"scan READY/CONFIRMED={ready_count}/{confirmed_count}, "
+            f"panel READY/CONFIRMED={len(ready_items)}/{len(conf_items)}. "
+            "Check selected timeframes and scan diagnostics."
+        )
 
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")

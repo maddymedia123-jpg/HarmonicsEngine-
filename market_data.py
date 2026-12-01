@@ -12,6 +12,7 @@ BINANCE_BASE_URL = "https://fapi.binance.com"
 OKX_BASE_URL = "https://www.okx.com"
 BYBIT_BASE_URL = "https://api.bybit.com"
 KUCOIN_BASE_URL = "https://api.kucoin.com"
+GATE_BASE_URL = "https://api.gateio.ws"
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
 TIMEFRAME_OPTIONS: Dict[str, str] = {
@@ -44,10 +45,21 @@ BINANCE_INTERVAL_MAP: Dict[str, str] = {
     "1D": "1d",
 }
 
+GATE_INTERVAL_MAP: Dict[str, str] = {
+    "1m": "1m",
+    "5m": "5m",
+    "15m": "15m",
+    "1H": "1h",
+    "2H": "2h",
+    "4H": "4h",
+    "1D": "1d",
+}
+
 DEFAULT_PERP_SYMBOLS: List[str] = [
     "BTCUSDT.P",
     "ETHUSDT.P",
     "SOLUSDT.P",
+    "LTCUSDT.P",
     "BNBUSDT.P",
     "XRPUSDT.P",
     "DOGEUSDT.P",
@@ -252,11 +264,14 @@ def fetch_perp_klines(
     tf_label: str,
     limit: int = 500,
     refresh_generation: int = 0,
+    minimum_bars: int = 1,
 ) -> pd.DataFrame:
     """
     Fetches perpetual swap futures OHLCV candles.
-    Primary: Binance USD-M perpetuals; fallback: OKX, Bybit, then KuCoin.
+    Primary: Binance USD-M perpetuals; fallback: Bybit, OKX, KuCoin, then Gate.io.
     """
+    if minimum_bars < 1:
+        raise MarketDataError("Minimum candle history must be at least one bar")
     binance_sym = _binance_symbol(symbol)
     swap_id = _to_okx_swap(symbol)
     bybit_sym = _to_bybit_linear(symbol)
@@ -264,13 +279,19 @@ def fetch_perp_klines(
 
     for provider, fn, arg in (
         ("Binance USD-M", _binance_candles, binance_sym),
-        ("OKX", _okx_candles, swap_id),
         ("Bybit", _bybit_candles, bybit_sym),
+        ("OKX", _okx_candles, swap_id),
     ):
         try:
             df = fn(arg, tf_label, limit)
             if df is not None and not df.empty:
                 normalized = _normalize_candles(df, limit, provider)
+                if len(normalized) < minimum_bars:
+                    errors.append(
+                        f"{provider}: insufficient candle history "
+                        f"({len(normalized)} bars; need {minimum_bars})"
+                    )
+                    continue
                 normalized.attrs["fallback_errors"] = list(errors)
                 return normalized
             errors.append(f"{provider}: no candle data")
@@ -298,15 +319,92 @@ def fetch_perp_klines(
                 }
                 for item in raw[:limit]
             ]
-            return _normalize_candles(pd.DataFrame(rows), limit, "KuCoin")
-        errors.append("KuCoin: no candle data")
+            normalized = _normalize_candles(pd.DataFrame(rows), limit, "KuCoin")
+            if len(normalized) < minimum_bars:
+                errors.append(
+                    f"KuCoin: insufficient candle history ({len(normalized)} bars; need {minimum_bars})"
+                )
+            else:
+                normalized.attrs["fallback_errors"] = list(errors)
+                return normalized
+        else:
+            errors.append("KuCoin: no candle data")
     except Exception as exc:
         errors.append(f"KuCoin: {exc}")
+
+    try:
+        gate_df = fetch_gate_klines(
+            symbol,
+            tf_label,
+            limit=limit,
+            refresh_generation=refresh_generation,
+            minimum_bars=minimum_bars,
+        )
+        gate_df.attrs["fallback_errors"] = list(errors)
+        return gate_df
+    except Exception as exc:
+        errors.append(f"Gate.io: {exc}")
 
     raise MarketDataError(
         f"No perpetual candles for {_binance_symbol(symbol)} {tf_label} from Binance USD-M or fallbacks "
         f"({'; '.join(errors)})"
     )
+
+
+@st.cache_data(ttl=30, show_spinner=False)
+def fetch_gate_klines(
+    coin_or_sym: str,
+    tf_label: str,
+    limit: int = 250,
+    refresh_generation: int = 0,
+    minimum_bars: int = 1,
+) -> pd.DataFrame:
+    contract = f"{clean_coin_name(coin_or_sym).upper()}_USDT"
+    interval = GATE_INTERVAL_MAP.get(tf_label, "1h")
+    if minimum_bars < 1:
+        raise MarketDataError("Minimum candle history must be at least one bar")
+    try:
+        resp = requests.get(
+            f"{GATE_BASE_URL}/api/v4/futures/usdt/candlesticks",
+            params={"contract": contract, "interval": interval, "limit": min(limit, 500)},
+            timeout=8,
+        )
+        resp.raise_for_status()
+        rows = resp.json()
+        if not isinstance(rows, list) or not rows:
+            raise MarketDataError(f"Gate.io returned no candles for {contract} {tf_label}")
+        sorted_rows = sorted(
+            [row for row in rows if isinstance(row, dict)],
+            key=lambda row: float(row.get("t", 0.0)),
+        )
+        records = [
+            {
+                "timestamp": pd.to_datetime(int(row.get("t", 0)), unit="s", utc=True),
+                "open": float(row.get("o", 0.0)),
+                "high": float(row.get("h", 0.0)),
+                "low": float(row.get("l", 0.0)),
+                "close": float(row.get("c", 0.0)),
+                "volume": float(row.get("v", row.get("sum", 0.0)) or 0.0),
+            }
+            for row in sorted_rows
+        ]
+        frame = pd.DataFrame(records).sort_values("timestamp").tail(limit).reset_index(drop=True)
+        numeric_columns = ["open", "high", "low", "close", "volume"]
+        for column in numeric_columns:
+            frame[column] = pd.to_numeric(frame[column], errors="coerce")
+        if frame[["timestamp", *numeric_columns]].isna().any().any() or not np.isfinite(
+            frame[numeric_columns].to_numpy(dtype=float)
+        ).all():
+            raise MarketDataError(f"Gate.io returned malformed candles for {contract} {tf_label}")
+        if len(frame) < minimum_bars:
+            raise MarketDataError(
+                f"Gate.io returned insufficient candle history for {contract} {tf_label}: "
+                f"{len(frame)} bars; need {minimum_bars}"
+            )
+        frame.attrs["source"] = "Gate.io"
+        return frame
+    except Exception as exc:
+        raise MarketDataError(f"Gate.io candle request failed for {contract} {tf_label}: {exc}") from exc
 
 
 def fetch_kucoin_klines(symbol: str, tf_label: str, limit: int = 500) -> pd.DataFrame:
