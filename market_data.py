@@ -15,6 +15,52 @@ BYBIT_BASE_URL = "https://api.bybit.com"
 KUCOIN_BASE_URL = "https://api.kucoin.com"
 KUCOIN_FUTURES_BASE_URL = "https://api-futures.kucoin.com"
 GATE_BASE_URL = "https://api.gateio.ws"
+COINGECKO_IDS = {
+    "BTC": "bitcoin",
+    "ETH": "ethereum",
+    "SOL": "solana",
+    "LTC": "litecoin",
+    "BNB": "binancecoin",
+    "XRP": "ripple",
+    "DOGE": "dogecoin",
+    "ADA": "cardano",
+    "LINK": "chainlink",
+    "AVAX": "avalanche-2",
+    "DOT": "polkadot",
+    "TAO": "bittensor",
+    "ARB": "arbitrum",
+    "SUI": "sui",
+    "APT": "aptos",
+    "NEAR": "near",
+    "SEI": "sei-network",
+    "HYPE": "hyperliquid",
+    "FET": "fetch-ai",
+    "ONDO": "ondo-finance",
+    "INJ": "injective-protocol",
+}
+COINPAPRIKA_IDS = {
+    "BTC": "btc-bitcoin",
+    "ETH": "eth-ethereum",
+    "SOL": "sol-solana",
+    "LTC": "ltc-litecoin",
+    "BNB": "bnb-binance-coin",
+    "XRP": "xrp-xrp",
+    "DOGE": "doge-dogecoin",
+    "ADA": "ada-cardano",
+    "LINK": "link-chainlink",
+    "AVAX": "avax-avalanche",
+    "DOT": "dot-polkadot",
+    "TAO": "tao-bittensor",
+    "ARB": "arb-arbitrum",
+    "SUI": "sui-sui",
+    "APT": "apt-aptos",
+    "NEAR": "near-near-protocol",
+    "SEI": "sei-sei",
+    "HYPE": "hype-hyperliquid",
+    "FET": "fet-fetch-ai",
+    "ONDO": "ondo-ondo-finance",
+    "INJ": "inj-injective",
+}
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
 TIMEFRAME_OPTIONS: Dict[str, str] = {
@@ -557,8 +603,9 @@ def fetch_binance_reference_price(
     symbol: str,
     refresh_generation: int = 0,
     cache_buster: int = 0,
-) -> float:
+) -> Tuple[Optional[float], str]:
     binance_sym = _binance_symbol(symbol)
+    coin = clean_coin_name(symbol).upper()
     errors: List[str] = []
     for endpoint, price_key in (
         ("/fapi/v1/ticker/price", "price"),
@@ -576,11 +623,110 @@ def fetch_binance_reference_price(
                 raise MarketDataError(str(payload["msg"]))
             price = float(payload[price_key])
             if np.isfinite(price) and price > 0:
-                return price
+                return price, "Binance USD-M"
             errors.append(f"{endpoint}: invalid price")
         except Exception as exc:
             errors.append(f"{endpoint}: {exc}")
-    raise MarketDataError(f"No live Binance USD-M reference price for {binance_sym} ({'; '.join(errors)})")
+
+    aggregator_requests = []
+    coingecko_id = COINGECKO_IDS.get(coin)
+    if coingecko_id:
+        aggregator_requests.append(
+            (
+                "CoinGecko USD",
+                "https://api.coingecko.com/api/v3/simple/price",
+                {"ids": coingecko_id, "vs_currencies": "usd"},
+                lambda payload: payload.get(coingecko_id, {}).get("usd"),
+            )
+        )
+    aggregator_requests.append(
+        (
+            "CryptoCompare USD",
+            "https://min-api.cryptocompare.com/data/price",
+            {"fsym": coin, "tsyms": "USD"},
+            lambda payload: payload.get("USD"),
+        )
+    )
+    coinpaprika_id = COINPAPRIKA_IDS.get(coin)
+    if coinpaprika_id:
+        aggregator_requests.append(
+            (
+                "CoinPaprika USD",
+                f"https://api.coinpaprika.com/v1/tickers/{coinpaprika_id}",
+                {"quotes": "USD"},
+                lambda payload: (payload.get("quotes") or {}).get("USD", {}).get("price"),
+            )
+        )
+    for label, url, params, get_value in aggregator_requests:
+        try:
+            response = requests.get(url, params=params, timeout=5)
+            response.raise_for_status()
+            payload = response.json()
+            value = get_value(payload)
+            price = float(value)
+            if np.isfinite(price) and price > 0:
+                return price, label
+            errors.append(f"{label}: invalid price")
+        except Exception as exc:
+            errors.append(f"{label}: {exc}")
+
+    exchange_prices: List[Tuple[str, float]] = []
+    try:
+        response = requests.get(
+            f"{OKX_BASE_URL}/api/v5/market/ticker",
+            params={"instId": _to_okx_swap(symbol)},
+            timeout=5,
+        )
+        response.raise_for_status()
+        rows = response.json().get("data") or []
+        if rows:
+            price = float(rows[0].get("last"))
+            if np.isfinite(price) and price > 0:
+                exchange_prices.append(("OKX", price))
+    except Exception as exc:
+        errors.append(f"OKX ticker: {exc}")
+
+    try:
+        response = requests.get(
+            f"{GATE_BASE_URL}/api/v4/futures/usdt/tickers",
+            params={"contract": f"{coin}_USDT"},
+            timeout=5,
+        )
+        response.raise_for_status()
+        rows = response.json()
+        if isinstance(rows, list) and rows:
+            price = float(rows[0].get("last") or rows[0].get("mark_price"))
+            if np.isfinite(price) and price > 0:
+                exchange_prices.append(("Gate.io", price))
+    except Exception as exc:
+        errors.append(f"Gate.io ticker: {exc}")
+
+    try:
+        contract = f"{'XBT' if coin == 'BTC' else coin}USDTM"
+        response = requests.get(
+            f"{KUCOIN_FUTURES_BASE_URL}/api/v1/ticker",
+            params={"symbol": contract},
+            timeout=5,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        data = payload.get("data") or {}
+        value = data.get("price") or data.get("lastTradePrice")
+        if payload.get("code") == "200000" and value is not None:
+            price = float(value)
+            if np.isfinite(price) and price > 0:
+                exchange_prices.append(("KuCoin", price))
+    except Exception as exc:
+        errors.append(f"KuCoin ticker: {exc}")
+
+    if exchange_prices:
+        price = float(np.median([value for _, value in exchange_prices]))
+        if len(exchange_prices) == 1:
+            source = f"{exchange_prices[0][0]} swap ticker"
+        else:
+            source = "Swap ticker consensus (" + ", ".join(name for name, _ in exchange_prices) + ")"
+        return price, source
+    return None, "Unavailable"
 
 
 def print_perp_market_data_diagnostic(
@@ -646,10 +792,14 @@ def fetch_market_data_batch(
     refresh_generation: int = 0,
     limit: int = 500,
     minimum_bars: int = 1,
-) -> Tuple[Dict[Tuple[str, str], Dict[str, pd.DataFrame]], Dict[str, Optional[float]], List[str]]:
+) -> Tuple[
+    Dict[Tuple[str, str], Dict[str, pd.DataFrame]],
+    Dict[str, Tuple[Optional[float], str]],
+    List[str],
+]:
     providers = ("Binance USD-M", "OKX", "Gate.io", "KuCoin")
     frames: Dict[Tuple[str, str], Dict[str, pd.DataFrame]] = {}
-    references: Dict[str, Optional[float]] = {}
+    references: Dict[str, Tuple[Optional[float], str]] = {}
     errors: List[str] = []
     unique_targets = list(dict.fromkeys(targets))
     coins = list(dict.fromkeys(clean_coin_name(symbol) for symbol, _ in unique_targets))
@@ -685,10 +835,10 @@ def fetch_market_data_batch(
                 if task_type == "candles":
                     frames[target][provider] = data
                 else:
-                    references[target] = float(data)
+                    references[target] = data
             except Exception as exc:
                 if task_type == "reference":
-                    references[target] = None
+                    references[target] = (None, "Unavailable")
                 errors.append(f"{target[0] if task_type == 'candles' else target} "
                               f"{target[1] if task_type == 'candles' else ''} "
                               f"{provider}: {exc}".strip())
