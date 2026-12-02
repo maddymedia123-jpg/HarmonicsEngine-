@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime
 import re
 import time
+import uuid
 from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
@@ -47,6 +48,7 @@ from turso_store import (
     load_saved_summaries,
     record_generated_signals,
     record_scan_heartbeat,
+    record_trade_killed,
     run_on_demand_trader_agent,
     save_active_trades,
     save_scan_settings,
@@ -122,11 +124,11 @@ def evaluate_sl_and_tp_posture(trade: Dict[str, object]) -> Tuple[str, Optional[
     sl_hit = bool(trade.get("sl_hit", False))
 
     if sl_hit:
-        return "SL HIT", primary_sl if isinstance(primary_sl, (int, float)) else None, "SL hit—trade closing after grace window."
+        return "SL HIT", primary_sl if isinstance(primary_sl, (int, float)) else None, "SL hit—trade remains visible until manually killed."
     if tp1_hit and tp2_hit and tp3_hit:
-        return "TP HIT", None, "All TPs hit—trade closing after grace window."
+        return "ALL TPs HIT", None, "All TPs hit—trade remains visible until manually killed."
     if tp3_hit:
-        return "TP3 HIT", None, "TP3 hit—target complete; verify remaining target flags and close state."
+        return "TP3 HIT", None, "TP3 hit—review target flags; trade remains visible until manually killed."
     if tp2_hit:
         be_val = float(be_sl) if isinstance(be_sl, (int, float)) else (float(entry_p) if isinstance(entry_p, (int, float)) else None)
         return "BREAK-EVEN SL (TP3 FOCUS)", be_val, "TP2 hit—keep SL at Break-Even and target TP3."
@@ -166,6 +168,65 @@ def compute_tp_progress(
             return 0.0
         pct = ((entry - live_price) / (entry - tp)) * 100.0
     return float(max(0.0, min(100.0, pct)))
+
+
+def update_trade_hit_status(
+    trade: Dict[str, object],
+    live_price: Optional[float],
+    now_ts: float,
+) -> None:
+    direction = str(trade.get("pattern_type") or "BULLISH")
+    if isinstance(live_price, (int, float)) and not trade.get("sl_hit", False):
+        if direction == "BULLISH":
+            for tp_key, hit_key in (("tp1", "tp1_hit"), ("tp2", "tp2_hit"), ("tp3", "tp3_hit")):
+                target = trade.get(tp_key)
+                if isinstance(target, (int, float)) and live_price >= target:
+                    trade[hit_key] = True
+            primary_sl = trade.get("sl")
+            if isinstance(primary_sl, (int, float)) and live_price <= primary_sl:
+                trade["sl_hit"] = True
+        else:
+            for tp_key, hit_key in (("tp1", "tp1_hit"), ("tp2", "tp2_hit"), ("tp3", "tp3_hit")):
+                target = trade.get(tp_key)
+                if isinstance(target, (int, float)) and live_price <= target:
+                    trade[hit_key] = True
+            primary_sl = trade.get("sl")
+            if isinstance(primary_sl, (int, float)) and live_price >= primary_sl:
+                trade["sl_hit"] = True
+
+    all_tps_hit = bool(trade.get("tp1_hit") and trade.get("tp2_hit") and trade.get("tp3_hit"))
+    sl_hit = bool(trade.get("sl_hit", False))
+    if (all_tps_hit or sl_hit) and not trade.get("closed_ts"):
+        trade["closed_ts"] = now_ts
+        trade["exit_reason"] = "SL HIT" if sl_hit else "ALL TPs HIT"
+
+
+def remove_active_trade(
+    trades: List[Dict[str, object]],
+    target: Dict[str, object],
+) -> List[Dict[str, object]]:
+    trade_id = str(target.get("trade_id") or "")
+    if trade_id:
+        return [trade for trade in trades if str(trade.get("trade_id") or "") != trade_id]
+    return [
+        trade
+        for trade in trades
+        if not (
+            trade.get("coin") == target.get("coin")
+            and trade.get("timeframe") == target.get("timeframe")
+            and trade.get("pattern_type") == target.get("pattern_type")
+        )
+    ]
+
+
+def trade_alert_scope(trade: Dict[str, object]) -> str:
+    coin = str(trade.get("coin", ""))
+    timeframe = str(trade.get("timeframe", ""))
+    direction = str(trade.get("pattern_type", ""))
+    entry = trade.get("entry_d")
+    entry_key = format(float(entry), ".12g") if isinstance(entry, (int, float)) else str(entry or "unknown")
+    trade_key = str(trade.get("trade_id") or f"{direction}_{entry_key}")
+    return f"{coin}_{timeframe}_{trade_key}"
 
 
 def render_tradingview_chart(tv_symbol: str, tf_label: str, height: int = 430) -> None:
@@ -402,7 +463,14 @@ if "show_summary_toggle" not in st.session_state:
 
 def _persist_active_trades_safely() -> None:
     try:
-        save_active_trades(st.session_state.active_trades)
+        remote_configured = turso_configured()
+        saved = save_active_trades(st.session_state.active_trades)
+        if remote_configured and not saved:
+            if not st.session_state.get("_turso_write_warning_shown", False):
+                st.warning("Active trades were saved locally, but the Turso write failed.")
+                st.session_state._turso_write_warning_shown = True
+        else:
+            st.session_state._turso_write_warning_shown = False
     except Exception as exc:
         st.warning(f"Active-trade storage write failed; in-session trades are retained: {exc}")
 
@@ -481,13 +549,7 @@ with st.sidebar:
     st.divider()
     st.subheader("Multi-Exchange Feed")
     st.caption("OKX, Gate.io, KuCoin, and Binance USD-M are cross-checked; the closest feed to Binance is selected automatically.")
-    post_exit_grace_hrs = st.slider(
-        "Keep closed trade (TP/SL hit) before exit (hrs)",
-        min_value=0.0,
-        max_value=4.0,
-        value=2.0,
-        step=0.5,
-    )
+    st.caption("Trades remain visible after SL or all TP targets are hit until you click Kill.")
 
     st.divider()
     st.subheader("Live Scanning (Non-Blocking)")
@@ -552,7 +614,7 @@ params = {
 }
 
 st.title("Harmonics Engine")
-st.caption("Pine v6 BatPattern engine with cross-verified swap feeds, Binance-aligned trade levels, auto-exit into the backtest logbook, and master partner AI.")
+st.caption("Pine v6 BatPattern engine with cross-verified swap feeds, Binance-aligned trade levels, persistent active-trade tracking, and master partner AI.")
 
 coins_list = [clean_coin_name(s) for s in symbols_list]
 last_price_by_coin: Dict[str, Optional[float]] = {}
@@ -741,43 +803,12 @@ for trade in st.session_state.active_trades:
         if "calibration_source" not in trade:
             trade["calibration_source"] = latest_scan.calibration_source
 
-    if isinstance(live_price, (int, float)) and not trade.get("sl_hit", False):
-        if direction == "BULLISH":
-            if trade.get("tp1") is not None and live_price >= trade["tp1"] and not trade.get("tp1_hit"):
-                trade["tp1_hit"] = True
-            if trade.get("tp2") is not None and live_price >= trade["tp2"] and not trade.get("tp2_hit"):
-                trade["tp2_hit"] = True
-            if trade.get("tp3") is not None and live_price >= trade["tp3"] and not trade.get("tp3_hit"):
-                trade["tp3_hit"] = True
-            if trade.get("sl") is not None and live_price <= trade["sl"]:
-                trade["sl_hit"] = True
-        else:
-            if trade.get("tp1") is not None and live_price <= trade["tp1"] and not trade.get("tp1_hit"):
-                trade["tp1_hit"] = True
-            if trade.get("tp2") is not None and live_price <= trade["tp2"] and not trade.get("tp2_hit"):
-                trade["tp2_hit"] = True
-            if trade.get("tp3") is not None and live_price <= trade["tp3"] and not trade.get("tp3_hit"):
-                trade["tp3_hit"] = True
-            if trade.get("sl") is not None and live_price >= trade["sl"]:
-                trade["sl_hit"] = True
-
-    all_tps_hit = bool(trade.get("tp1_hit") and trade.get("tp2_hit") and trade.get("tp3_hit"))
-    sl_hit = bool(trade.get("sl_hit", False))
-    is_finished = all_tps_hit or sl_hit
-
-    if is_finished and not trade.get("closed_ts"):
-        trade["closed_ts"] = now_ts
-        trade["exit_reason"] = "TP HIT" if all_tps_hit else "SL HIT"
+    update_trade_hit_status(trade, live_price, now_ts)
 
     sl_mode, active_sl_val, sl_action_note = evaluate_sl_and_tp_posture(trade)
     trade["sl_mode"] = sl_mode
     trade["active_sl_guidance"] = active_sl_val
     trade["sl_action_note"] = sl_action_note
-
-    if is_finished:
-        elapsed_hrs = (now_ts - float(trade.get("closed_ts", now_ts))) / 3600.0
-        if elapsed_hrs > float(post_exit_grace_hrs):
-            continue
 
     surviving_trades.append(trade)
 
@@ -811,13 +842,12 @@ def _dispatch_discord_for_trade_state(trade: Dict[str, object], partner_summary:
     tp2_hit = bool(trade.get("tp2_hit", False))
     tp3_hit = bool(trade.get("tp3_hit", False))
     sl_hit = bool(trade.get("sl_hit", False))
+    all_tps_hit = tp1_hit and tp2_hit and tp3_hit
+    event_scope = trade_alert_scope(trade)
     wall = str(trade.get("tp_obstacle_note") or "Clear path")
     tf_h = TF_HOURS.get(tf, 1.0)
     eta_tp2 = str(trade.get("eta_tp2") or format_eta_pkt(8.0 * tf_h))
     eta_tp3 = str(trade.get("eta_tp3") or format_eta_pkt(16.0 * tf_h))
-
-    if score_val < int(discord_low_threshold) and not (sl_hit or (tp1_hit and tp2_hit and tp3_hit)):
-        return
 
     fields = [
         {"name": "Entry / Live", "value": f"{fmt_price(entry_p if isinstance(entry_p, (int, float)) else None)} -> {fmt_price(live_p if isinstance(live_p, (int, float)) else None)}", "inline": True},
@@ -829,7 +859,7 @@ def _dispatch_discord_for_trade_state(trade: Dict[str, object], partner_summary:
 
     if partner_summary:
         send_discord_webhook_alert(
-            event_key=f"partner_{coin}_{tf}_{sl_mode}_{int(tp1_hit)}{int(tp2_hit)}{int(tp3_hit)}",
+            event_key=f"partner_{event_scope}_{sl_mode}_{int(tp1_hit)}{int(tp2_hit)}{int(tp3_hit)}",
             title=f"Partner Read — {coin}USDT.P [{tf}] ({direction})",
             description=partner_summary[:1800],
             fields=fields,
@@ -840,62 +870,64 @@ def _dispatch_discord_for_trade_state(trade: Dict[str, object], partner_summary:
 
     if sl_hit:
         send_discord_webhook_alert(
-            event_key=f"sl_hit_{coin}_{tf}",
+            event_key=f"sl_hit_{event_scope}",
             title=f"SL HIT — {coin}USDT.P [{tf}] ({direction})",
-            description=f"SL hit. Logged for backtest; closing active slot after {post_exit_grace_hrs}h window.",
+            description="SL hit. Trade remains in Active Trades until manually killed.",
             fields=fields,
             webhook_url_override=discord_webhook_url,
             color=0xEF4444,
         )
-    elif tp1_hit and tp2_hit and tp3_hit:
+    if tp1_hit:
         send_discord_webhook_alert(
-            event_key=f"all_tp_hit_{coin}_{tf}",
-            title=f"TP HIT — {coin}USDT.P [{tf}] ({direction})",
-            description=f"All TPs hit. Logged for backtest; closing active slot after {post_exit_grace_hrs}h window.",
-            fields=fields,
-            webhook_url_override=discord_webhook_url,
-            color=0x10B981,
-        )
-    elif tp3_hit:
-        send_discord_webhook_alert(
-            event_key=f"tp3_hit_{coin}_{tf}",
-            title=f"TP3 HIT — {coin}USDT.P [{tf}] ({direction})",
-            description="TP3 hit. Verify target completion and logbook state.",
-            fields=fields,
-            webhook_url_override=discord_webhook_url,
-            color=0x10B981,
-        )
-    elif tp2_hit:
-        send_discord_webhook_alert(
-            event_key=f"tp2_hit_{coin}_{tf}",
-            title=f"TP2 Hit -> Break-Even & TP3 ({eta_tp3}) — {coin}USDT.P [{tf}]",
-            description=f"TP2 hit. Hold Break-Even SL and watch TP3 ({fmt_price(trade.get('tp3'))}).",
-            fields=fields,
-            webhook_url_override=discord_webhook_url,
-            color=0x22C55E,
-        )
-    elif tp1_hit:
-        send_discord_webhook_alert(
-            event_key=f"tp1_hit_{coin}_{tf}",
-            title=f"TP1 Hit -> Close or Shift SL to BE for TP2 ({eta_tp2}) — {coin}USDT.P [{tf}]",
-            description=f"TP1 hit. Close at TP1 or shift SL to Break-Even and look for TP2 ({fmt_price(trade.get('tp2'))}).",
+            event_key=f"tp1_hit_{event_scope}",
+            title=f"TP1 HIT — {coin}USDT.P [{tf}] ({direction})",
+            description=f"TP1 hit at {fmt_price(trade.get('tp1'))}.",
             fields=fields,
             webhook_url_override=discord_webhook_url,
             color=0x00C853,
         )
-    elif sl_mode == "SECONDARY SL (TRAILING)":
+    if tp2_hit:
         send_discord_webhook_alert(
-            event_key=f"sec_sl_{coin}_{tf}",
-            title=f"SL Move -> Secondary SL — {coin}USDT.P [{tf}]",
-            description=f"Price moved in favor; trail with Secondary SL ({fmt_price(active_sl if isinstance(active_sl, (int, float)) else None)}).",
+            event_key=f"tp2_hit_{event_scope}",
+            title=f"TP2 HIT — {coin}USDT.P [{tf}] ({direction})",
+            description=f"TP2 hit at {fmt_price(trade.get('tp2'))}.",
             fields=fields,
             webhook_url_override=discord_webhook_url,
-            color=0xF59E0B,
+            color=0x22C55E,
+        )
+    if tp3_hit:
+        send_discord_webhook_alert(
+            event_key=f"tp3_hit_{event_scope}",
+            title=f"TP3 HIT — {coin}USDT.P [{tf}] ({direction})",
+            description=f"TP3 hit at {fmt_price(trade.get('tp3'))}.",
+            fields=fields,
+            webhook_url_override=discord_webhook_url,
+            color=0x10B981,
+        )
+    if all_tps_hit:
+        send_discord_webhook_alert(
+            event_key=f"all_tp_hit_{event_scope}",
+            title=f"ALL TPs HIT — {coin}USDT.P [{tf}] ({direction})",
+            description="All targets hit. Trade remains in Active Trades until manually killed.",
+            fields=fields,
+            webhook_url_override=discord_webhook_url,
+            color=0x10B981,
         )
 
-    if wall != "Clear path":
+    if score_val >= int(discord_low_threshold) and not (sl_hit or tp1_hit or tp2_hit or tp3_hit):
+        if sl_mode == "SECONDARY SL (TRAILING)":
+            send_discord_webhook_alert(
+                event_key=f"sec_sl_{event_scope}",
+                title=f"SL Move -> Secondary SL — {coin}USDT.P [{tf}]",
+                description=f"Price moved in favor; trail with Secondary SL ({fmt_price(active_sl if isinstance(active_sl, (int, float)) else None)}).",
+                fields=fields,
+                webhook_url_override=discord_webhook_url,
+                color=0xF59E0B,
+            )
+
+    if score_val >= int(discord_low_threshold) and wall != "Clear path":
         send_discord_webhook_alert(
-            event_key=f"wall_{coin}_{tf}_{wall}",
+            event_key=f"wall_{event_scope}_{wall}",
             title=f"Path Alert — {coin}USDT.P [{tf}]",
             description=wall,
             fields=fields,
@@ -1071,34 +1103,36 @@ def _render_active_monitor_body() -> None:
 
                         with c3:
                             if sl_hit:
-                                st.error(f"SL HIT — Logged for backtest (exits in up to {post_exit_grace_hrs:g}h)")
-                            elif all_tps_hit:
-                                st.success(f"TP HIT — All targets complete; logged for backtest (exits in up to {post_exit_grace_hrs:g}h)")
-                            else:
-                                for tp_label, tp_val, hit_flag, mult_h in (
-                                    ("TP1", tp1_p, trade.get("tp1_hit", False), 4.0 * tf_h),
-                                    ("TP2", tp2_p, trade.get("tp2_hit", False), 8.0 * tf_h),
-                                    ("TP3", tp3_p, trade.get("tp3_hit", False), 16.0 * tf_h),
-                                ):
-                                    prog = 100.0 if hit_flag else compute_tp_progress(
-                                        live_p if isinstance(live_p, (int, float)) else None,
-                                        entry_p if isinstance(entry_p, (int, float)) else None,
-                                        tp_val if isinstance(tp_val, (int, float)) else None,
-                                        sl_p if isinstance(sl_p, (int, float)) else None,
-                                        direction,
-                                    )
-                                    eta_str = "HIT" if hit_flag else format_eta_pkt(mult_h * (1.0 - prog / 100.0))
-                                    if tp_label == "TP2":
-                                        trade["eta_tp2"] = eta_str
-                                    elif tp_label == "TP3":
-                                        trade["eta_tp3"] = eta_str
-                                    st.progress(int(round(prog)), text=f"{tp_label} ({fmt_price(tp_val if isinstance(tp_val, (int, float)) else None)}): {prog:.0f}% · {eta_str}")
+                                st.error("SL HIT — Trade retained until manually killed.")
+                            if all_tps_hit:
+                                st.success("ALL TPs HIT — Trade retained until manually killed.")
+                            for tp_label, tp_val, hit_flag, mult_h in (
+                                ("TP1", tp1_p, trade.get("tp1_hit", False), 4.0 * tf_h),
+                                ("TP2", tp2_p, trade.get("tp2_hit", False), 8.0 * tf_h),
+                                ("TP3", tp3_p, trade.get("tp3_hit", False), 16.0 * tf_h),
+                            ):
+                                prog = 100.0 if hit_flag else compute_tp_progress(
+                                    live_p if isinstance(live_p, (int, float)) else None,
+                                    entry_p if isinstance(entry_p, (int, float)) else None,
+                                    tp_val if isinstance(tp_val, (int, float)) else None,
+                                    sl_p if isinstance(sl_p, (int, float)) else None,
+                                    direction,
+                                )
+                                eta_str = "HIT" if hit_flag else format_eta_pkt(mult_h * (1.0 - prog / 100.0))
+                                if tp_label == "TP2":
+                                    trade["eta_tp2"] = eta_str
+                                elif tp_label == "TP3":
+                                    trade["eta_tp3"] = eta_str
+                                st.progress(
+                                    int(round(prog)),
+                                    text=f"{tp_label} ({fmt_price(tp_val if isinstance(tp_val, (int, float)) else None)}): {prog:.0f}% · {eta_str}",
+                                )
 
                         with c4:
                             if sl_hit:
                                 st.error("SL HIT")
                             elif all_tps_hit:
-                                st.success("TP HIT")
+                                st.success("ALL TPs HIT")
                             else:
                                 st.info(sl_action_note)
                                 if trade.get("bad_confluences"):
@@ -1111,11 +1145,17 @@ def _render_active_monitor_body() -> None:
 
                         with c5:
                             if st.button("Kill", key=f"kill_{tab_idx}_{idx}_{coin}_{tf}", width="stretch"):
-                                st.session_state.active_trades = [
-                                    t
-                                    for t in st.session_state.active_trades
-                                    if not (t["coin"] == coin and t["timeframe"] == tf and t["pattern_type"] == direction)
-                                ]
+                                try:
+                                    st.session_state.logbook = record_trade_killed(
+                                        st.session_state.logbook,
+                                        trade,
+                                    )
+                                except Exception as exc:
+                                    st.warning(f"Trade was removed, but its KILLED logbook event could not be saved: {exc}")
+                                st.session_state.active_trades = remove_active_trade(
+                                    st.session_state.active_trades,
+                                    trade,
+                                )
                                 _persist_active_trades_safely()
                                 st.rerun()
 
@@ -1247,6 +1287,8 @@ with pattern_tabs[0]:
                 if is_confirmed:
                     if is_committed_already:
                         st.success(f"Committed in Active Trades ({r.coin} [{r.timeframe}])")
+                    elif len(st.session_state.active_trades) >= 10:
+                        st.warning("Active Trade limit reached (10). Kill a trade before locking another.")
                     elif st.button(f"Lock [{r.timeframe}] {r.coin} into Active Trades", key=f"lock_{r.coin}_{r.timeframe}_{r.pattern_type}_{idx}"):
                         try:
                             calibration_note = refresh_confirmed_signal(r)
@@ -1257,6 +1299,7 @@ with pattern_tabs[0]:
                         if calibration_note:
                             st.info(calibration_note)
                         new_trade: Dict[str, object] = {
+                            "trade_id": uuid.uuid4().hex,
                             "coin": r.coin,
                             "timeframe": r.timeframe,
                             "pattern_type": r.pattern_type,
@@ -1307,9 +1350,9 @@ with pattern_tabs[0]:
                             st.warning(f"Logbook outcome sync failed; trade remains active: {exc}")
 
                         tf_h = TF_HOURS.get(r.timeframe, 1.0)
-                        if discord_enabled and r.total_score >= int(discord_low_threshold):
+                        if discord_enabled:
                             send_discord_webhook_alert(
-                                event_key=f"locked_{r.coin}_{r.timeframe}_{r.pattern_type}_{r.entry_d}",
+                                event_key=f"locked_{r.coin}_{r.timeframe}_{new_trade['trade_id']}",
                                 title=f"Active Signal Locked — {r.coin}USDT.P [{r.timeframe}]",
                                 description=(
                                     f"**{r.pattern_type} (`{r.sig_code}`)** · Prob Score **{r.total_score}/100** · Conf **{r.conf_pct:.0f}%**\n"
