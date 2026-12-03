@@ -218,32 +218,25 @@ def save_scan_settings(watchlist: List[str], selected_timeframes: List[str]) -> 
 
 
 def load_active_trades() -> List[Dict[str, Any]]:
+    if turso_configured():
+        rows = _query_turso("SELECT payload FROM active_trades ORDER BY id")
+        if rows:
+            trades: List[Dict[str, Any]] = []
+            for row in rows:
+                payload = row.get("payload")
+                try:
+                    trade = json.loads(payload) if isinstance(payload, str) else payload
+                except (TypeError, ValueError) as exc:
+                    logging.warning("Skipping invalid active trade payload from Turso: %s", exc)
+                    continue
+                if isinstance(trade, dict):
+                    trades.append(trade)
+            if trades:
+                _write_json("active_trades", trades[:10])
+                return trades[:10]
+
     data = _read_json("active_trades", [])
-    local_trades = [trade for trade in data if isinstance(trade, dict)] if isinstance(data, list) else []
-    if local_trades:
-        return local_trades
-
-    if not turso_configured():
-        return []
-
-    rows = _query_turso("SELECT payload FROM active_trades ORDER BY id")
-    if rows is None:
-        return []
-
-    trades: List[Dict[str, Any]] = []
-    for row in rows:
-        payload = row.get("payload")
-        try:
-            trade = json.loads(payload) if isinstance(payload, str) else payload
-        except (TypeError, ValueError) as exc:
-            logging.warning("Skipping invalid active trade payload from Turso: %s", exc)
-            continue
-        if isinstance(trade, dict):
-            trades.append(trade)
-
-    if trades:
-        _write_json("active_trades", trades)
-    return trades
+    return [trade for trade in data if isinstance(trade, dict)][:10] if isinstance(data, list) else []
 
 
 def save_active_trades(trades: List[Dict[str, Any]]) -> bool:
@@ -486,7 +479,7 @@ def _append_trade_event(record: Dict[str, Any], status: str, now_pkt: str, now_e
 def sync_logbook_outcomes(
     logbook: List[Dict[str, Any]],
     active_trades: List[Dict[str, Any]],
-    last_price_by_coin: Dict[str, Optional[float]],
+    last_price_by_coin: Optional[Dict[str, Optional[float]]] = None,
 ) -> List[Dict[str, Any]]:
     records = (
         [record for record in logbook if isinstance(record, dict)]
@@ -531,46 +524,21 @@ def sync_logbook_outcomes(
         trade_id = str(rec.get("trade_id") or "")
         tr = active_by_id.get(trade_id) if trade_id else active_by_identity.get(_trade_identity(rec))
 
-        if rec.get("outcome") in ("KILLED", "SL HIT", "ALL TPs HIT", "TP HIT"):
+        if rec.get("outcome") == "KILLED":
             continue
 
-        coin = str(rec.get("coin", ""))
-        ptype = str(rec.get("pattern_type", ""))
-        live_p = tr.get("last_price") if tr and tr.get("last_price") is not None else last_price_by_coin.get(coin)
+        if tr is None:
+            continue
+
         old_tp1_hit = bool(rec.get("tp1_hit", False))
         old_tp2_hit = bool(rec.get("tp2_hit", False))
         old_tp3_hit = bool(rec.get("tp3_hit", False))
         old_sl_hit = bool(rec.get("sl_hit", False))
 
-        tp1_hit = bool(rec.get("tp1_hit", False)) or bool(tr and tr.get("tp1_hit"))
-        tp2_hit = bool(rec.get("tp2_hit", False)) or bool(tr and tr.get("tp2_hit"))
-        tp3_hit = bool(rec.get("tp3_hit", False)) or bool(tr and tr.get("tp3_hit"))
-        sl_hit = bool(rec.get("sl_hit", False)) or bool(tr and tr.get("sl_hit"))
-
-        tp1 = rec.get("tp1")
-        tp2 = rec.get("tp2")
-        tp3 = rec.get("tp3")
-        sl = rec.get("sl")
-
-        if isinstance(live_p, (int, float)):
-            if ptype == "BULLISH":
-                if isinstance(tp1, (int, float)) and live_p >= tp1:
-                    tp1_hit = True
-                if isinstance(tp2, (int, float)) and live_p >= tp2:
-                    tp2_hit = True
-                if isinstance(tp3, (int, float)) and live_p >= tp3:
-                    tp3_hit = True
-                if isinstance(sl, (int, float)) and live_p <= sl:
-                    sl_hit = True
-            elif ptype == "BEARISH":
-                if isinstance(tp1, (int, float)) and live_p <= tp1:
-                    tp1_hit = True
-                if isinstance(tp2, (int, float)) and live_p <= tp2:
-                    tp2_hit = True
-                if isinstance(tp3, (int, float)) and live_p <= tp3:
-                    tp3_hit = True
-                if isinstance(sl, (int, float)) and live_p >= sl:
-                    sl_hit = True
+        tp1_hit = bool(tr.get("tp1_hit", False))
+        tp2_hit = bool(tr.get("tp2_hit", False))
+        tp3_hit = bool(tr.get("tp3_hit", False))
+        sl_hit = bool(tr.get("sl_hit", False))
 
         all_tps_hit = tp1_hit and tp2_hit and tp3_hit
         event_added = False

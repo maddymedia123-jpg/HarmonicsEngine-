@@ -76,6 +76,15 @@ def select_closest_exchange(
     if not verified:
         return pd.DataFrame(), None, [], None
 
+    if "Binance USD-M" in verified:
+        binance_close = float(exchange_frames["Binance USD-M"]["close"].iloc[-1])
+        spread_pct = (
+            abs(binance_close - binance_ref) / binance_ref * 100.0
+            if binance_ref is not None and np.isfinite(binance_ref) and binance_ref > 0
+            else None
+        )
+        return exchange_frames["Binance USD-M"], "Binance USD-M", verified, spread_pct
+
     if binance_ref is None or not np.isfinite(binance_ref) or binance_ref <= 0:
         source = verified[0]
         return exchange_frames[source], source, verified, None
