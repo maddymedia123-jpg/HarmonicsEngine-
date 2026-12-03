@@ -5,6 +5,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 import requests
@@ -47,14 +48,42 @@ def _read_json(name: str, default: Any) -> Any:
         return default
     try:
         return json.loads(p.read_text(encoding="utf-8"))
-    except Exception:
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        logging.warning("Could not read local storage file %s: %s", p, exc)
         return default
 
 
 def _write_json(name: str, payload: Any) -> None:
     _ensure_local_dir()
     p = LOCAL_STORE_DIR / f"{name}.json"
-    p.write_text(json.dumps(payload, indent=2, default=str), encoding="utf-8")
+    temporary_path: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=p.parent,
+            prefix=f".{p.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as temporary_file:
+            temporary_path = Path(temporary_file.name)
+            json.dump(payload, temporary_file, indent=2, default=str)
+            temporary_file.flush()
+            os.fsync(temporary_file.fileno())
+        os.replace(temporary_path, p)
+    finally:
+        if temporary_path is not None and temporary_path.exists():
+            temporary_path.unlink()
+
+
+def _warn_turso_write_failure() -> None:
+    try:
+        if st.session_state.get("_turso_write_warning_shown", False):
+            return
+        st.session_state._turso_write_warning_shown = True
+        st.warning("A Turso write failed; local storage remains available for this app instance.")
+    except Exception:
+        return
 
 
 def _turso_http_url() -> str:
@@ -84,10 +113,12 @@ def _exec_turso(statements: List[Dict[str, Any]]) -> bool:
         for result in response_data.get("results", []):
             if result.get("type") == "error" or result.get("error"):
                 logging.warning("Turso statement failed: %s", result.get("error", result))
+                _warn_turso_write_failure()
                 return False
         return True
     except Exception as exc:
         logging.warning("Turso write failed; local storage remains available: %s", exc)
+        _warn_turso_write_failure()
         return False
 
 
@@ -188,16 +219,16 @@ def save_scan_settings(watchlist: List[str], selected_timeframes: List[str]) -> 
 
 def load_active_trades() -> List[Dict[str, Any]]:
     if turso_configured():
-        rows = _query_turso("SELECT payload FROM active_trades")
+        rows = _query_turso("SELECT payload FROM active_trades ORDER BY id")
         if rows:
-            trades = []
+            trades: List[Dict[str, Any]] = []
             for row in rows:
+                payload = row.get("payload")
                 try:
-                    trade = json.loads(row.get("payload") or "")
+                    trade = json.loads(payload) if isinstance(payload, str) else payload
                 except (TypeError, ValueError) as exc:
-                    logging.warning("Turso active trade was invalid; trying local storage: %s", exc)
-                    trades = []
-                    break
+                    logging.warning("Skipping invalid active trade payload from Turso: %s", exc)
+                    continue
                 if isinstance(trade, dict):
                     trades.append(trade)
             if trades:
@@ -208,20 +239,25 @@ def load_active_trades() -> List[Dict[str, Any]]:
     return [trade for trade in data if isinstance(trade, dict)][:10] if isinstance(data, list) else []
 
 
-def save_active_trades(trades: List[Dict[str, Any]]) -> None:
-    _write_json("active_trades", trades[:10])
-    _exec_turso(
+def save_active_trades(trades: List[Dict[str, Any]]) -> bool:
+    if len(trades) > 10:
+        raise ValueError("Cannot persist more than 10 active trades.")
+    clean_trades = [trade for trade in trades if isinstance(trade, dict)]
+    _write_json("active_trades", clean_trades)
+    if not turso_configured():
+        return False
+    return _exec_turso(
         [
             {"sql": "DELETE FROM active_trades"},
             *[
                 {
-                    "sql": "INSERT INTO active_trades (id, payload) VALUES (?, ?)",
+                    "sql": "INSERT OR REPLACE INTO active_trades (id, payload) VALUES (?, ?)",
                     "args": [
                         {"type": "text", "value": f"{t.get('coin','')}_{t.get('timeframe','')}_{t.get('pattern_type','')}"},
                         {"type": "text", "value": json.dumps(t, default=str)},
                     ],
                 }
-                for t in trades[:10]
+                for t in clean_trades
             ],
         ]
     )
@@ -229,7 +265,29 @@ def save_active_trades(trades: List[Dict[str, Any]]) -> None:
 
 def load_logbook() -> List[Dict[str, Any]]:
     data = _read_json("signal_logbook", [])
-    return [record for record in data if isinstance(record, dict)] if isinstance(data, list) else []
+    local_records = [record for record in data if isinstance(record, dict)] if isinstance(data, list) else []
+    if local_records:
+        return local_records[:500]
+
+    if not turso_configured():
+        return []
+
+    rows = _query_turso("SELECT payload FROM signal_logbook ORDER BY ts_epoch DESC LIMIT 500")
+    if rows is None:
+        return []
+    records: List[Dict[str, Any]] = []
+    for row in rows:
+        payload = row.get("payload")
+        try:
+            record = json.loads(payload) if isinstance(payload, str) else payload
+        except (TypeError, ValueError) as exc:
+            logging.warning("Skipping invalid logbook payload from Turso: %s", exc)
+            continue
+        if isinstance(record, dict):
+            records.append(record)
+    if records:
+        _write_json("signal_logbook", records)
+    return records
 
 
 def _persist_logbook(records: List[Dict[str, Any]]) -> None:
@@ -357,33 +415,125 @@ def record_generated_signals(existing_logbook: List[Dict[str, Any]], results: Li
     return records[:500]
 
 
+def _trade_identity(record: Dict[str, Any]) -> Tuple[str, str, str, str, str]:
+    entry = record.get("entry_d")
+    try:
+        entry_key = format(float(entry), ".12g") if entry is not None else ""
+    except (TypeError, ValueError):
+        entry_key = str(entry or "")
+    return (
+        str(record.get("coin", "")),
+        str(record.get("timeframe", "")),
+        str(record.get("pattern_type", "")),
+        entry_key,
+        str(record.get("status_label") or "CONFIRMED"),
+    )
+
+
+def _logbook_record_matches_trade(record: Dict[str, Any], trade: Dict[str, Any]) -> bool:
+    trade_id = str(trade.get("trade_id") or "")
+    record_trade_id = str(record.get("trade_id") or "")
+    if trade_id and record_trade_id:
+        return trade_id == record_trade_id
+    return _trade_identity(record) == _trade_identity(trade)
+
+
+def _new_trade_logbook_record(trade: Dict[str, Any]) -> Dict[str, Any]:
+    now_dt = datetime.now(PKT_TZ)
+    return {
+        "trade_id": str(trade.get("trade_id") or ""),
+        "coin": trade.get("coin", ""),
+        "timeframe": trade.get("timeframe", ""),
+        "pattern_type": trade.get("pattern_type", ""),
+        "status_label": trade.get("status_label", "CONFIRMED"),
+        "entry_d": trade.get("entry_d"),
+        "sl": trade.get("sl"),
+        "tp1": trade.get("tp1"),
+        "tp2": trade.get("tp2"),
+        "tp3": trade.get("tp3"),
+        "tp1_hit": bool(trade.get("tp1_hit", False)),
+        "tp2_hit": bool(trade.get("tp2_hit", False)),
+        "tp3_hit": bool(trade.get("tp3_hit", False)),
+        "sl_hit": bool(trade.get("sl_hit", False)),
+        "outcome": "TRACKING",
+        "trade_status": "TRACKING",
+        "events": [],
+        "closed_pkt": "",
+        "ts_epoch": now_dt.timestamp(),
+        "timestamp_pkt": now_dt.strftime("%Y-%m-%d %H:%M PKT"),
+    }
+
+
+def _append_trade_event(record: Dict[str, Any], status: str, now_pkt: str, now_epoch: float) -> bool:
+    events = record.get("events")
+    if not isinstance(events, list):
+        events = []
+        record["events"] = events
+    if any(isinstance(event, dict) and event.get("status") == status for event in events):
+        return False
+    events.append({"status": status, "timestamp_pkt": now_pkt, "ts_epoch": now_epoch})
+    record["events"] = events[-20:]
+    return True
+
+
 def sync_logbook_outcomes(
     logbook: List[Dict[str, Any]],
     active_trades: List[Dict[str, Any]],
+    last_price_by_coin: Optional[Dict[str, Optional[float]]] = None,
 ) -> List[Dict[str, Any]]:
-    if not isinstance(logbook, list) or not logbook:
-        _persist_logbook([])
-        return []
-
-    records = [record for record in logbook if isinstance(record, dict)]
-    if not records:
-        _persist_logbook([])
-        return []
-
+    records = (
+        [record for record in logbook if isinstance(record, dict)]
+        if isinstance(logbook, list)
+        else []
+    )
     updated = False
-    now_pkt = datetime.now(PKT_TZ).strftime("%Y-%m-%d %H:%M PKT")
-    active_map: Dict[Tuple[str, str, str], Dict[str, Any]] = {
-        (str(t.get("coin", "")), str(t.get("timeframe", "")), str(t.get("pattern_type", ""))): t
-        for t in active_trades
+    now_dt = datetime.now(PKT_TZ)
+    now_pkt = now_dt.strftime("%Y-%m-%d %H:%M PKT")
+    now_epoch = now_dt.timestamp()
+
+    for trade in active_trades:
+        matches = next(
+            (record for record in records if _logbook_record_matches_trade(record, trade)),
+            None,
+        )
+        if matches is None or (
+            trade.get("trade_id")
+            and matches.get("trade_id")
+            and matches.get("trade_id") != trade.get("trade_id")
+        ) or (
+            matches is not None
+            and trade.get("trade_id")
+            and not matches.get("trade_id")
+            and matches.get("outcome") not in (None, "", "TRACKING")
+        ):
+            matches = _new_trade_logbook_record(trade)
+            records.insert(0, matches)
+            updated = True
+        elif trade.get("trade_id") and not matches.get("trade_id"):
+            matches["trade_id"] = str(trade["trade_id"])
+            updated = True
+
+    active_by_id = {
+        str(trade.get("trade_id")): trade
+        for trade in active_trades
+        if trade.get("trade_id")
     }
+    active_by_identity = {_trade_identity(trade): trade for trade in active_trades}
 
     for rec in records:
-        coin = str(rec.get("coin", ""))
-        tf = str(rec.get("timeframe", ""))
-        ptype = str(rec.get("pattern_type", ""))
-        tr = active_map.get((coin, tf, ptype))
+        trade_id = str(rec.get("trade_id") or "")
+        tr = active_by_id.get(trade_id) if trade_id else active_by_identity.get(_trade_identity(rec))
+
+        if rec.get("outcome") == "KILLED":
+            continue
+
         if tr is None:
             continue
+
+        old_tp1_hit = bool(rec.get("tp1_hit", False))
+        old_tp2_hit = bool(rec.get("tp2_hit", False))
+        old_tp3_hit = bool(rec.get("tp3_hit", False))
+        old_sl_hit = bool(rec.get("sl_hit", False))
 
         tp1_hit = bool(tr.get("tp1_hit", False))
         tp2_hit = bool(tr.get("tp2_hit", False))
@@ -391,10 +541,31 @@ def sync_logbook_outcomes(
         sl_hit = bool(tr.get("sl_hit", False))
 
         all_tps_hit = tp1_hit and tp2_hit and tp3_hit
+        event_added = False
+        if tp1_hit:
+            event_added |= _append_trade_event(rec, "TP1 HIT", now_pkt, now_epoch)
+        if tp2_hit:
+            event_added |= _append_trade_event(rec, "TP2 HIT", now_pkt, now_epoch)
+        if tp3_hit:
+            event_added |= _append_trade_event(rec, "TP3 HIT", now_pkt, now_epoch)
+        if sl_hit:
+            event_added |= _append_trade_event(rec, "SL HIT", now_pkt, now_epoch)
+        if all_tps_hit:
+            event_added |= _append_trade_event(rec, "ALL TPs HIT", now_pkt, now_epoch)
+        if (
+            event_added
+            or (tp1_hit and not old_tp1_hit)
+            or (tp2_hit and not old_tp2_hit)
+            or (tp3_hit and not old_tp3_hit)
+            or (sl_hit and not old_sl_hit)
+            or (all_tps_hit and not (old_tp1_hit and old_tp2_hit and old_tp3_hit))
+        ):
+            updated = True
+
         if sl_hit:
             new_outcome = "SL HIT"
         elif all_tps_hit:
-            new_outcome = "TP HIT"
+            new_outcome = "ALL TPs HIT"
         elif tp3_hit:
             new_outcome = "TP3 HIT"
         elif tp2_hit:
@@ -410,19 +581,54 @@ def sync_logbook_outcomes(
             or rec.get("tp3_hit") != tp3_hit
             or rec.get("sl_hit") != sl_hit
             or rec.get("outcome") != new_outcome
+            or rec.get("trade_status") != new_outcome
         ):
             rec["tp1_hit"] = tp1_hit
             rec["tp2_hit"] = tp2_hit
             rec["tp3_hit"] = tp3_hit
             rec["sl_hit"] = sl_hit
             rec["outcome"] = new_outcome
-            if new_outcome in ("TP HIT", "SL HIT") and not rec.get("closed_pkt"):
+            rec["trade_status"] = new_outcome
+            if new_outcome in ("ALL TPs HIT", "SL HIT") and not rec.get("closed_pkt"):
                 rec["closed_pkt"] = now_pkt
             updated = True
 
     if updated:
         _persist_logbook(records)
     return records
+
+
+def record_trade_killed(
+    logbook: List[Dict[str, Any]],
+    trade: Dict[str, Any],
+) -> List[Dict[str, Any]]:
+    records = (
+        [record for record in logbook if isinstance(record, dict)]
+        if isinstance(logbook, list)
+        else []
+    )
+    record = next(
+        (item for item in records if _logbook_record_matches_trade(item, trade)),
+        None,
+    )
+    if record is None or (
+        trade.get("trade_id")
+        and record.get("trade_id")
+        and record.get("trade_id") != trade.get("trade_id")
+    ):
+        record = _new_trade_logbook_record(trade)
+        records.insert(0, record)
+
+    now_dt = datetime.now(PKT_TZ)
+    now_pkt = now_dt.strftime("%Y-%m-%d %H:%M PKT")
+    _append_trade_event(record, "KILLED", now_pkt, now_dt.timestamp())
+    record["outcome"] = "KILLED"
+    record["trade_status"] = "KILLED"
+    record["closed_pkt"] = record.get("closed_pkt") or now_pkt
+    if trade.get("trade_id"):
+        record["trade_id"] = str(trade["trade_id"])
+    _persist_logbook(records)
+    return records[:500]
 
 
 def filter_logbook_records(records: List[Dict[str, Any]], horizon: str) -> List[Dict[str, Any]]:
@@ -587,7 +793,7 @@ def _build_partner_layman_summary(
     if sl_hit:
         call = "SL hit—close/step out and wait for a fresh setup."
     elif tp3_hit or (tp1_hit and tp2_hit and tp3_hit):
-        call = "All TPs hit—take full profit and let the trade roll off after the close window."
+        call = "All TPs hit—take full profit; the trade remains in the monitor until manually killed."
     elif tp2_hit:
         call = f"TP2 hit—keep SL at Break-Even and look for TP3 ({eta_tp3 or 'next leg'}), or lock gains if momentum slows."
     elif tp1_hit:
@@ -710,6 +916,18 @@ def run_on_demand_trader_agent(
         )
 
 
+def _notify_discord_status(category: str, message: str) -> None:
+    try:
+        notices = st.session_state.get("_discord_status_notices", [])
+        if category in notices:
+            return
+        st.session_state["_discord_status_notices"] = [*notices, category]
+        logging.warning("%s", message)
+        st.warning(message)
+    except Exception:
+        logging.warning("%s", message)
+
+
 def send_discord_webhook_alert(
     event_key: str,
     title: str,
@@ -721,6 +939,10 @@ def send_discord_webhook_alert(
 ) -> bool:
     hook_url = (webhook_url_override or "").strip() or _get_secret("DISCORD_WEBHOOK_URL", "")
     if not hook_url:
+        _notify_discord_status(
+            "unconfigured",
+            "Discord alert not sent: configure a webhook URL in the sidebar or DISCORD_WEBHOOK_URL in Secrets.",
+        )
         return False
 
     sent_map = _read_json("discord_events", {})
@@ -729,6 +951,21 @@ def send_discord_webhook_alert(
 
     if not force and sent_map.get(event_key):
         return False
+    if not force and turso_configured():
+        rows = _query_turso(
+            "SELECT ts_epoch FROM discord_events WHERE event_key = ?",
+            [{"type": "text", "value": event_key}],
+        )
+        if rows:
+            sent_map[event_key] = rows[0].get("ts_epoch") or datetime.now(PKT_TZ).timestamp()
+            try:
+                _write_json("discord_events", sent_map)
+            except OSError as exc:
+                _notify_discord_status(
+                    "dedup_storage_failed",
+                    f"Discord alert was already sent, but its local dedup record could not be saved ({type(exc).__name__}).",
+                )
+            return False
 
     payload = {
         "username": "Harmonics Partner",
@@ -746,9 +983,32 @@ def send_discord_webhook_alert(
     try:
         resp = requests.post(hook_url, json=payload, timeout=8)
         resp.raise_for_status()
-        sent_map[event_key] = datetime.now(PKT_TZ).timestamp()
+    except requests.RequestException as exc:
+        status_code = getattr(getattr(exc, "response", None), "status_code", None)
+        detail = f"HTTP {status_code}" if status_code else "network/request error"
+        _notify_discord_status(
+            "delivery_failed",
+            f"Discord alert delivery failed ({detail}; {type(exc).__name__}). Check the webhook configuration and connection.",
+        )
+        return False
+    except Exception as exc:
+        _notify_discord_status(
+            "delivery_failed",
+            f"Discord alert delivery failed ({type(exc).__name__}). Check the app log and webhook configuration.",
+        )
+        return False
+
+    sent_map[event_key] = datetime.now(PKT_TZ).timestamp()
+    try:
         _write_json("discord_events", sent_map)
-        _exec_turso(
+    except OSError as exc:
+        _notify_discord_status(
+            "dedup_storage_failed",
+            f"Discord alert was sent, but its local dedup record could not be saved ({type(exc).__name__}).",
+        )
+
+    if turso_configured():
+        saved = _exec_turso(
             [
                 {
                     "sql": "INSERT OR REPLACE INTO discord_events (event_key, ts_epoch, payload) VALUES (?, ?, ?)",
@@ -760,6 +1020,16 @@ def send_discord_webhook_alert(
                 }
             ]
         )
-        return True
+        if not saved:
+            _notify_discord_status(
+                "dedup_turso_failed",
+                "Discord alert was sent, but Turso could not save its deduplication record; it may be repeated on another app instance.",
+            )
+    try:
+        notices = st.session_state.get("_discord_status_notices", [])
+        st.session_state["_discord_status_notices"] = [
+            notice for notice in notices if notice not in ("delivery_failed", "unconfigured")
+        ]
     except Exception:
-        return False
+        pass
+    return True

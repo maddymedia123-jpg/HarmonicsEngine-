@@ -117,7 +117,40 @@ class TradeMonitorTests(unittest.TestCase):
         }
 
         with patch("turso_store._persist_logbook"):
-            result = sync_logbook_outcomes([record], [])
+            result = sync_logbook_outcomes([record], [], {"APT": 140.0})
+
+        self.assertFalse(result[0]["tp1_hit"])
+        self.assertEqual(result[0]["outcome"], "TRACKING")
+
+    def test_logbook_uses_active_trade_flags_instead_of_stale_record_flags(self) -> None:
+        record = {
+            "trade_id": "trade-1",
+            "coin": "APT",
+            "timeframe": "2H",
+            "pattern_type": "BULLISH",
+            "entry_d": 100.0,
+            "tp1_hit": True,
+            "tp2_hit": False,
+            "tp3_hit": False,
+            "sl_hit": False,
+            "outcome": "TP1 HIT",
+            "trade_status": "TP1 HIT",
+        }
+        active_trade = {
+            "trade_id": "trade-1",
+            "coin": "APT",
+            "timeframe": "2H",
+            "pattern_type": "BULLISH",
+            "entry_d": 100.0,
+            "tp1_hit": False,
+            "tp2_hit": False,
+            "tp3_hit": False,
+            "sl_hit": False,
+            "last_price": 105.0,
+        }
+
+        with patch("turso_store._persist_logbook"):
+            result = sync_logbook_outcomes([record], [active_trade], {"APT": 140.0})
 
         self.assertFalse(result[0]["tp1_hit"])
         self.assertEqual(result[0]["outcome"], "TRACKING")
