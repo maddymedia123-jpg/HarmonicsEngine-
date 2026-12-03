@@ -38,6 +38,31 @@ def create_locked_trade(
     return trade
 
 
+def sanitize_unverified_tp_hit_flags(trades: list[Dict[str, object]]) -> bool:
+    changed = False
+    for trade in trades:
+        direction = str(trade.get("pattern_type") or "")
+        last_price = _price(trade.get("last_price"))
+        for field in ("tp1", "tp2", "tp3"):
+            hit_flag = f"{field}_hit"
+            hit_timestamp = f"{hit_flag}_ts"
+            if not trade.get(hit_flag) or trade.get(hit_timestamp) is not None:
+                continue
+
+            target = _price(trade.get(field))
+            if direction == "BULLISH":
+                reached = last_price is not None and target is not None and last_price >= target
+            elif direction == "BEARISH":
+                reached = last_price is not None and target is not None and last_price <= target
+            else:
+                reached = False
+
+            if not reached:
+                trade[hit_flag] = False
+                changed = True
+    return changed
+
+
 def update_trade_hit_status(trade: Dict[str, object], live_price: Optional[float]) -> None:
     current = _price(live_price)
     if current is None:

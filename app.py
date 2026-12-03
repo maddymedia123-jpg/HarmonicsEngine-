@@ -57,6 +57,7 @@ from trade_monitor import (
     create_locked_trade,
     evaluate_sl_and_tp_posture,
     reset_trade_hit_status,
+    sanitize_unverified_tp_hit_flags,
     should_keep_trade_active,
     update_trade_hit_status,
 )
@@ -340,10 +341,16 @@ if "selected_timeframes" in st.session_state:
         st.session_state.selected_timeframes = []
 if "active_trades" not in st.session_state:
     try:
-        st.session_state.active_trades = load_active_trades()
+        active_trades = load_active_trades()
     except Exception as exc:
-        st.session_state.active_trades = []
+        active_trades = []
         startup_errors.append(f"Active-trade storage read failed; continuing without saved trades: {exc}")
+    if sanitize_unverified_tp_hit_flags(active_trades):
+        try:
+            save_active_trades(active_trades)
+        except Exception as exc:
+            startup_errors.append(f"Cleaned active trades could not be persisted: {exc}")
+    st.session_state.active_trades = active_trades
 if "logbook" not in st.session_state:
     try:
         st.session_state.logbook = load_logbook()

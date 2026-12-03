@@ -4,10 +4,11 @@ from unittest.mock import patch
 import pandas as pd
 
 from bat_engine import select_closest_exchange
-from turso_store import sync_logbook_outcomes
+from turso_store import load_active_trades, sync_logbook_outcomes
 from trade_monitor import (
     create_locked_trade,
     evaluate_sl_and_tp_posture,
+    sanitize_unverified_tp_hit_flags,
     should_keep_trade_active,
     update_trade_hit_status,
 )
@@ -120,6 +121,65 @@ class TradeMonitorTests(unittest.TestCase):
 
         self.assertFalse(result[0]["tp1_hit"])
         self.assertEqual(result[0]["outcome"], "TRACKING")
+
+    def test_sanitizes_unverified_tp_hits_when_last_price_has_not_reached_target(self) -> None:
+        trades = [
+            {
+                "pattern_type": "BULLISH",
+                "last_price": 9.0,
+                "tp1": 10.0,
+                "tp1_hit": True,
+            },
+            {
+                "pattern_type": "BEARISH",
+                "last_price": 11.0,
+                "tp1": 10.0,
+                "tp1_hit": True,
+            },
+        ]
+
+        self.assertTrue(sanitize_unverified_tp_hit_flags(trades))
+        self.assertEqual([trade["tp1_hit"] for trade in trades], [False, False])
+
+    def test_keeps_tp_hits_with_timestamp_or_reached_target(self) -> None:
+        trades = [
+            {
+                "pattern_type": "BULLISH",
+                "last_price": 10.0,
+                "tp1": 10.0,
+                "tp1_hit": True,
+            },
+            {
+                "pattern_type": "BEARISH",
+                "last_price": 9.0,
+                "tp1": 10.0,
+                "tp1_hit": True,
+            },
+            {
+                "pattern_type": "BULLISH",
+                "last_price": 9.0,
+                "tp1": 10.0,
+                "tp1_hit": True,
+                "tp1_hit_ts": 1234.0,
+            },
+        ]
+
+        self.assertFalse(sanitize_unverified_tp_hit_flags(trades))
+        self.assertTrue(all(trade["tp1_hit"] for trade in trades))
+
+    def test_load_active_trades_prefers_turso_and_caches_records_locally(self) -> None:
+        stored_trade = {"coin": "APT", "timeframe": "2H", "tp1_hit": True}
+        with (
+            patch("turso_store.turso_configured", return_value=True),
+            patch("turso_store._query_turso", return_value=[{"payload": '{"coin":"APT","timeframe":"2H","tp1_hit":true}'}]),
+            patch("turso_store._write_json") as write_json,
+            patch("turso_store._read_json") as read_json,
+        ):
+            trades = load_active_trades()
+
+        self.assertEqual(trades, [stored_trade])
+        write_json.assert_called_once_with("active_trades", [stored_trade])
+        read_json.assert_not_called()
 
 
 if __name__ == "__main__":

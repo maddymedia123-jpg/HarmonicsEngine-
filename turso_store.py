@@ -187,8 +187,25 @@ def save_scan_settings(watchlist: List[str], selected_timeframes: List[str]) -> 
 
 
 def load_active_trades() -> List[Dict[str, Any]]:
+    if turso_configured():
+        rows = _query_turso("SELECT payload FROM active_trades")
+        if rows:
+            trades = []
+            for row in rows:
+                try:
+                    trade = json.loads(row.get("payload") or "")
+                except (TypeError, ValueError) as exc:
+                    logging.warning("Turso active trade was invalid; trying local storage: %s", exc)
+                    trades = []
+                    break
+                if isinstance(trade, dict):
+                    trades.append(trade)
+            if trades:
+                _write_json("active_trades", trades[:10])
+                return trades[:10]
+
     data = _read_json("active_trades", [])
-    return data if isinstance(data, list) else []
+    return [trade for trade in data if isinstance(trade, dict)][:10] if isinstance(data, list) else []
 
 
 def save_active_trades(trades: List[Dict[str, Any]]) -> None:
