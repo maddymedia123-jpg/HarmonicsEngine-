@@ -343,7 +343,6 @@ def record_generated_signals(existing_logbook: List[Dict[str, Any]], results: Li
 def sync_logbook_outcomes(
     logbook: List[Dict[str, Any]],
     active_trades: List[Dict[str, Any]],
-    last_price_by_coin: Dict[str, Optional[float]],
 ) -> List[Dict[str, Any]]:
     if not isinstance(logbook, list) or not logbook:
         _persist_logbook([])
@@ -366,37 +365,13 @@ def sync_logbook_outcomes(
         tf = str(rec.get("timeframe", ""))
         ptype = str(rec.get("pattern_type", ""))
         tr = active_map.get((coin, tf, ptype))
-        live_p = tr.get("last_price") if tr and tr.get("last_price") is not None else last_price_by_coin.get(coin)
+        if tr is None:
+            continue
 
-        tp1_hit = bool(rec.get("tp1_hit", False)) or bool(tr and tr.get("tp1_hit"))
-        tp2_hit = bool(rec.get("tp2_hit", False)) or bool(tr and tr.get("tp2_hit"))
-        tp3_hit = bool(rec.get("tp3_hit", False)) or bool(tr and tr.get("tp3_hit"))
-        sl_hit = bool(rec.get("sl_hit", False)) or bool(tr and tr.get("sl_hit"))
-
-        tp1 = rec.get("tp1")
-        tp2 = rec.get("tp2")
-        tp3 = rec.get("tp3")
-        sl = rec.get("sl")
-
-        if isinstance(live_p, (int, float)):
-            if ptype == "BULLISH":
-                if isinstance(tp1, (int, float)) and live_p >= tp1:
-                    tp1_hit = True
-                if isinstance(tp2, (int, float)) and live_p >= tp2:
-                    tp2_hit = True
-                if isinstance(tp3, (int, float)) and live_p >= tp3:
-                    tp3_hit = True
-                if isinstance(sl, (int, float)) and live_p <= sl:
-                    sl_hit = True
-            elif ptype == "BEARISH":
-                if isinstance(tp1, (int, float)) and live_p <= tp1:
-                    tp1_hit = True
-                if isinstance(tp2, (int, float)) and live_p <= tp2:
-                    tp2_hit = True
-                if isinstance(tp3, (int, float)) and live_p <= tp3:
-                    tp3_hit = True
-                if isinstance(sl, (int, float)) and live_p >= sl:
-                    sl_hit = True
+        tp1_hit = bool(tr.get("tp1_hit", False))
+        tp2_hit = bool(tr.get("tp2_hit", False))
+        tp3_hit = bool(tr.get("tp3_hit", False))
+        sl_hit = bool(tr.get("sl_hit", False))
 
         all_tps_hit = tp1_hit and tp2_hit and tp3_hit
         if sl_hit:

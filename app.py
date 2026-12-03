@@ -12,8 +12,6 @@ import streamlit.components.v1 as components
 
 from bat_engine import (
     BatScanResult,
-    apply_live_reference_calibration,
-    calibrate_bat_result,
     enrich_multi_timeframe_context,
     run_bat_engine,
     select_closest_exchange,
@@ -54,6 +52,13 @@ from turso_store import (
     send_discord_webhook_alert,
     sync_logbook_outcomes,
     turso_configured,
+)
+from trade_monitor import (
+    create_locked_trade,
+    evaluate_sl_and_tp_posture,
+    reset_trade_hit_status,
+    should_keep_trade_active,
+    update_trade_hit_status,
 )
 
 st.set_page_config(page_title="Harmonics Engine — Bat Pattern", layout="wide")
@@ -109,45 +114,6 @@ def format_tf_counts(items: List[BatScanResult], tfs: List[str]) -> str:
     return " · ".join(parts)
 
 
-def evaluate_sl_and_tp_posture(trade: Dict[str, object]) -> Tuple[str, Optional[float], str]:
-    direction = str(trade.get("pattern_type") or "BULLISH")
-    live_p = trade.get("last_price")
-    entry_p = trade.get("entry_d")
-    primary_sl = trade.get("sl")
-    secondary_sl = trade.get("secondary_sl")
-    be_sl = trade.get("break_even_sl") or entry_p
-    tp1_hit = bool(trade.get("tp1_hit", False))
-    tp2_hit = bool(trade.get("tp2_hit", False))
-    tp3_hit = bool(trade.get("tp3_hit", False))
-    sl_hit = bool(trade.get("sl_hit", False))
-
-    if sl_hit:
-        return "SL HIT", primary_sl if isinstance(primary_sl, (int, float)) else None, "SL hit—trade closing after grace window."
-    if tp1_hit and tp2_hit and tp3_hit:
-        return "TP HIT", None, "All TPs hit—trade closing after grace window."
-    if tp3_hit:
-        return "TP3 HIT", None, "TP3 hit—target complete; verify remaining target flags and close state."
-    if tp2_hit:
-        be_val = float(be_sl) if isinstance(be_sl, (int, float)) else (float(entry_p) if isinstance(entry_p, (int, float)) else None)
-        return "BREAK-EVEN SL (TP3 FOCUS)", be_val, "TP2 hit—keep SL at Break-Even and target TP3."
-    if tp1_hit:
-        be_val = float(be_sl) if isinstance(be_sl, (int, float)) else (float(entry_p) if isinstance(entry_p, (int, float)) else None)
-        return (
-            "SHIFT SL TO BREAK-EVEN -> LOOK FOR TP2",
-            be_val,
-            "TP1 hit—close here or shift SL to Break-Even for TP2.",
-        )
-
-    fav_move = False
-    if isinstance(live_p, (int, float)) and isinstance(entry_p, (int, float)):
-        fav_move = (direction == "BULLISH" and live_p > entry_p) or (direction == "BEARISH" and live_p < entry_p)
-
-    if fav_move and isinstance(secondary_sl, (int, float)):
-        return "SECONDARY SL (TRAILING)", float(secondary_sl), "Price in favor—trail with Secondary SL."
-
-    return "PRIMARY SL", float(primary_sl) if isinstance(primary_sl, (int, float)) else None, "Hold Primary SL."
-
-
 def compute_tp_progress(
     live_price: Optional[float],
     entry: Optional[float],
@@ -165,7 +131,7 @@ def compute_tp_progress(
         if sl is not None and live_price >= sl:
             return 0.0
         pct = ((entry - live_price) / (entry - tp)) * 100.0
-    return float(max(0.0, min(100.0, pct)))
+    return float(max(0.0, min(99.0, pct)))
 
 
 def render_tradingview_chart(tv_symbol: str, tf_label: str, height: int = 430) -> None:
@@ -480,9 +446,9 @@ with st.sidebar:
 
     st.divider()
     st.subheader("Multi-Exchange Feed")
-    st.caption("OKX, Gate.io, KuCoin, and Binance USD-M are cross-checked; the closest feed to Binance is selected automatically.")
+    st.caption("Binance USD-M perpetuals are primary to match TradingView; other swap feeds are used only when Binance candles are unavailable.")
     post_exit_grace_hrs = st.slider(
-        "Keep closed trade (TP/SL hit) before exit (hrs)",
+        "Keep TP-complete trade before exit (hrs)",
         min_value=0.0,
         max_value=4.0,
         value=2.0,
@@ -559,7 +525,7 @@ last_price_by_coin: Dict[str, Optional[float]] = {}
 source_used_by_coin: Dict[str, str] = {}
 gate_diff_pct_by_coin: Dict[str, Optional[float]] = {}
 scan_errors: List[str] = list(startup_errors)
-feed_mode = "Auto (Closest to Binance)"
+feed_mode = "Binance Swap (Matches TV)"
 
 results: List[BatScanResult] = []
 df_lookup: Dict[tuple, pd.DataFrame] = {}
@@ -596,10 +562,10 @@ for (coin, timeframe), feeds in exchange_frames.items():
         _record_provider_success(provider)
 
 for coin in coins_list:
-    binance_ref, _ = binance_references.get(coin, (None, "Unavailable"))
-    last_price_by_coin[coin] = binance_ref
+    binance_ref, reference_source = binance_references.get(coin, (None, "Unavailable"))
+    last_price_by_coin[coin] = binance_ref if reference_source == "Binance USD-M" else None
     if last_price_by_coin[coin] is None:
-        scan_errors.append(f"{coin}: live reference unavailable from Binance and fallback sources.")
+        scan_errors.append(f"{coin}: Binance USD-M live price unavailable; using selected swap-feed candles.")
 
 for tf in selected_tfs:
     for sym in symbols_list:
@@ -607,15 +573,16 @@ for tf in selected_tfs:
         scan_error: Optional[str] = None
         feeds = exchange_frames.get((coin, tf), {})
         binance_ref, reference_source = binance_references.get(coin, (None, "Unavailable"))
-        df, closest_source, verified_exchanges, spread_pct = select_closest_exchange(feeds, binance_ref)
+        binance_market_ref = binance_ref if reference_source == "Binance USD-M" else None
+        df, closest_source, verified_exchanges, spread_pct = select_closest_exchange(feeds, binance_market_ref)
         if not df.empty:
             fetched_count += 1
             source_counts[closest_source or "Unknown"] = source_counts.get(closest_source or "Unknown", 0) + 1
             if coin not in source_used_by_coin or source_used_by_coin[coin] == "Unavailable":
                 source_used_by_coin[coin] = closest_source or "Unknown"
-            if gate_diff_pct_by_coin.get(coin) is None and "Gate.io" in feeds and binance_ref:
+            if gate_diff_pct_by_coin.get(coin) is None and "Gate.io" in feeds and binance_market_ref:
                 gate_close = float(feeds["Gate.io"]["close"].iloc[-1])
-                gate_diff_pct_by_coin[coin] = abs(gate_close - binance_ref) / binance_ref * 100.0
+                gate_diff_pct_by_coin[coin] = abs(gate_close - binance_market_ref) / binance_market_ref * 100.0
         elif coin not in source_used_by_coin:
             source_used_by_coin[coin] = "Unavailable"
         df_lookup[(coin, tf)] = df
@@ -648,9 +615,9 @@ for tf in selected_tfs:
         scan_result.closest_source = closest_source or "Unavailable"
         scan_result.verified_exchanges = verified_exchanges
         scan_result.spread_pct = spread_pct
-        scan_result.calibration_source = reference_source
+        scan_result.calibration_source = f"Scan feed: {closest_source or 'Unavailable'}"
+        scan_result.binance_calibrated = False
         exchange_close = float(df["close"].iloc[-1]) if not df.empty else None
-        scan_result.binance_calibrated = calibrate_bat_result(scan_result, binance_ref, exchange_close)
         if last_price_by_coin.get(coin) is None and exchange_close is not None:
             last_price_by_coin[coin] = exchange_close
         results.append(scan_result)
@@ -713,11 +680,16 @@ surviving_trades: List[Dict[str, object]] = []
 for trade in st.session_state.active_trades:
     coin = str(trade["coin"])
     tf = str(trade["timeframe"])
-    direction = str(trade["pattern_type"])
+    latest_scan = result_map.get((coin, tf))
     live_price = last_price_by_coin.get(coin)
+    if latest_scan and latest_scan.closest_source != "Binance USD-M":
+        live_price = latest_scan.last_close or live_price
+    if "last_monitor_price" not in trade:
+        reset_trade_hit_status(trade, live_price, now_ts)
+    else:
+        update_trade_hit_status(trade, live_price)
     trade["last_price"] = live_price
 
-    latest_scan = result_map.get((coin, tf))
     if latest_scan:
         trade["conf_score"] = latest_scan.conf_score
         trade["conf_pct"] = latest_scan.conf_pct
@@ -741,26 +713,6 @@ for trade in st.session_state.active_trades:
         if "calibration_source" not in trade:
             trade["calibration_source"] = latest_scan.calibration_source
 
-    if isinstance(live_price, (int, float)) and not trade.get("sl_hit", False):
-        if direction == "BULLISH":
-            if trade.get("tp1") is not None and live_price >= trade["tp1"] and not trade.get("tp1_hit"):
-                trade["tp1_hit"] = True
-            if trade.get("tp2") is not None and live_price >= trade["tp2"] and not trade.get("tp2_hit"):
-                trade["tp2_hit"] = True
-            if trade.get("tp3") is not None and live_price >= trade["tp3"] and not trade.get("tp3_hit"):
-                trade["tp3_hit"] = True
-            if trade.get("sl") is not None and live_price <= trade["sl"]:
-                trade["sl_hit"] = True
-        else:
-            if trade.get("tp1") is not None and live_price <= trade["tp1"] and not trade.get("tp1_hit"):
-                trade["tp1_hit"] = True
-            if trade.get("tp2") is not None and live_price <= trade["tp2"] and not trade.get("tp2_hit"):
-                trade["tp2_hit"] = True
-            if trade.get("tp3") is not None and live_price <= trade["tp3"] and not trade.get("tp3_hit"):
-                trade["tp3_hit"] = True
-            if trade.get("sl") is not None and live_price >= trade["sl"]:
-                trade["sl_hit"] = True
-
     all_tps_hit = bool(trade.get("tp1_hit") and trade.get("tp2_hit") and trade.get("tp3_hit"))
     sl_hit = bool(trade.get("sl_hit", False))
     is_finished = all_tps_hit or sl_hit
@@ -774,10 +726,8 @@ for trade in st.session_state.active_trades:
     trade["active_sl_guidance"] = active_sl_val
     trade["sl_action_note"] = sl_action_note
 
-    if is_finished:
-        elapsed_hrs = (now_ts - float(trade.get("closed_ts", now_ts))) / 3600.0
-        if elapsed_hrs > float(post_exit_grace_hrs):
-            continue
+    if is_finished and not should_keep_trade_active(trade, now_ts, float(post_exit_grace_hrs)):
+        continue
 
     surviving_trades.append(trade)
 
@@ -788,7 +738,6 @@ try:
     st.session_state.logbook = sync_logbook_outcomes(
         st.session_state.logbook,
         st.session_state.active_trades,
-        last_price_by_coin,
     )
 except Exception as exc:
     scan_errors.append(f"Logbook outcome sync failed; scan results are still available: {exc}")
@@ -1071,7 +1020,7 @@ def _render_active_monitor_body() -> None:
 
                         with c3:
                             if sl_hit:
-                                st.error(f"SL HIT — Logged for backtest (exits in up to {post_exit_grace_hrs:g}h)")
+                                st.error("SL HIT — trade remains active until manually killed")
                             elif all_tps_hit:
                                 st.success(f"TP HIT — All targets complete; logged for backtest (exits in up to {post_exit_grace_hrs:g}h)")
                             else:
@@ -1180,16 +1129,21 @@ with pattern_tabs[0]:
 
     def refresh_confirmed_signal(r: BatScanResult) -> Optional[str]:
         raw_df = df_lookup.get((r.coin, r.timeframe), pd.DataFrame())
-        exchange_close = float(raw_df["close"].iloc[-1]) if not raw_df.empty else r.last_close
+        scan_feed_close = float(raw_df["close"].iloc[-1]) if not raw_df.empty else r.last_close
         fresh_reference, reference_source = fetch_binance_reference_price(
             r.coin,
             refresh_generation=scan_refresh_generation,
             cache_buster=time.time_ns(),
         )
-        note = apply_live_reference_calibration(r, fresh_reference, reference_source, exchange_close)
-        if fresh_reference is not None:
+        if (
+            fresh_reference is not None
+            and reference_source == "Binance USD-M"
+            and r.closest_source == "Binance USD-M"
+        ):
             last_price_by_coin[r.coin] = fresh_reference
-        return note
+            return None
+        last_price_by_coin[r.coin] = scan_feed_close
+        return "Binance USD-M live price unavailable; locked levels remain on the selected swap feed."
 
     def render_signal_panel(title: str, items: List[BatScanResult], is_confirmed: bool) -> None:
         st.subheader(f"{title} ({len(items)})")
@@ -1256,7 +1210,7 @@ with pattern_tabs[0]:
                             )
                         if calibration_note:
                             st.info(calibration_note)
-                        new_trade: Dict[str, object] = {
+                        signal_trade: Dict[str, object] = {
                             "coin": r.coin,
                             "timeframe": r.timeframe,
                             "pattern_type": r.pattern_type,
@@ -1277,10 +1231,6 @@ with pattern_tabs[0]:
                             "tp1": r.tp1,
                             "tp2": r.tp2,
                             "tp3": r.tp3,
-                            "tp1_hit": r.tp1_hit,
-                            "tp2_hit": r.tp2_hit,
-                            "tp3_hit": False,
-                            "sl_hit": False,
                             "closest_source": r.closest_source,
                             "verified_exchanges": list(r.verified_exchanges),
                             "spread_pct": r.spread_pct,
@@ -1288,8 +1238,12 @@ with pattern_tabs[0]:
                             "calibration_source": r.calibration_source,
                             "mtf_notes": r.mtf_notes,
                             "tp_obstacle_note": r.tp_obstacle_note,
-                            "last_price": last_price_by_coin.get(r.coin) or r.last_close,
                         }
+                        new_trade = create_locked_trade(
+                            signal_trade,
+                            last_price_by_coin.get(r.coin) or r.last_close,
+                            datetime.now(PKT_TZ).timestamp(),
+                        )
                         sl_m, a_sl, s_note = evaluate_sl_and_tp_posture(new_trade)
                         new_trade["sl_mode"] = sl_m
                         new_trade["active_sl_guidance"] = a_sl
@@ -1301,7 +1255,6 @@ with pattern_tabs[0]:
                             st.session_state.logbook = sync_logbook_outcomes(
                                 st.session_state.logbook,
                                 st.session_state.active_trades,
-                                last_price_by_coin,
                             )
                         except Exception as exc:
                             st.warning(f"Logbook outcome sync failed; trade remains active: {exc}")
